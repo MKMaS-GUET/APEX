@@ -48,10 +48,10 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
 
             candidate_logits = action_logits[candidate_indices]
             dist = Categorical(logits=candidate_logits)
-
-            best_candidate_idx = int(torch.argmax(candidate_logits).item())
+            
+            best_candidate_idx = int(torch.argmax(action_logits).item())
             validate_reward = -0.5
-            if best_candidate_idx in valid_indices:
+            if best_candidate_idx in candidate_indices:
                 validate_reward = 0.4
 
             action_rel = dist.sample()
