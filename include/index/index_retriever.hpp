@@ -128,7 +128,8 @@ class IndexRetriever {
      * @param pid The predicate ID.
      * @return A span of triples.
      */
-    std::vector<uint>* GetBySP(uint sid, uint pid);
+    std::vector<uint>* GetBySP(uint sid, uint pid, uint threads = 1, size_t max_values = SIZE_MAX);
+    void GetBySP(uint sid, uint pid, std::vector<uint>& result, uint threads = 1, size_t max_values = SIZE_MAX);
 
     /**
      * @brief Retrieves the set of subjects by object and predicate IDs.
@@ -136,7 +137,11 @@ class IndexRetriever {
      * @param pid The predicate ID.
      * @return A span of triples.
      */
-    std::vector<uint>* GetByOP(uint oid, uint pid);
+    std::vector<uint>* GetByOP(uint oid, uint pid, uint threads = 1, size_t max_values = SIZE_MAX);
+    void GetByOP(uint oid, uint pid, std::vector<uint>& result, uint threads = 1, size_t max_values = SIZE_MAX);
+
+    // Sorted IDs satisfying (x, pid, x). Only shared entities can match.
+    std::vector<uint> GetSelfLoops(uint pid, uint threads = 1);
 
     /**
      * @brief Retrieves the set of predicates by subject and object IDs.
@@ -145,6 +150,7 @@ class IndexRetriever {
      * @return A span of triples.
      */
     std::vector<uint>* GetBySO(uint sid, uint oid);
+    void GetBySO(uint sid, uint oid, std::vector<uint>& result);
 
     /**
      * @brief Retrieves the count of subjects for a given predicate ID.

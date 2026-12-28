@@ -1,9 +1,34 @@
 #ifndef BIT_OPERATION_HPP
 #define BIT_OPERATION_HPP
 
+#include <cstdint>
 #include "utils/mmap.hpp"
 
 namespace bitop {
+// Pack up to 32 bits at a time, most significant bit first, like AccessBitSequence.
+class WordWriter {
+    MMap<uint>& output_;
+    uint64_t buffer_ = 0;
+    unsigned used_ = 0;
+
+   public:
+    explicit WordWriter(MMap<uint>& output) : output_(output) {}
+
+    void Append(uint value, unsigned width) {
+        buffer_ = (buffer_ << width) | value;
+        used_ += width;
+        if (used_ >= 32) {
+            used_ -= 32;
+            output_.Write(static_cast<uint>(buffer_ >> used_));
+        }
+    }
+
+    void Finish() {
+        if (used_)
+            output_.Write(static_cast<uint>(buffer_ << (32 - used_)));
+    }
+};
+
 #define bit_set(bits, offset) ((bits)[(offset) / 8] |= (1 << (7 - (offset) % 8)))
 #define bit_get(bits, offset) (((bits)[(offset) / 8] >> (7 - (offset) % 8)) & 1)
 

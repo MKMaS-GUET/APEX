@@ -1,29 +1,27 @@
+#include <tbb/parallel_sort.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include <fstream>
+#include <numeric>
 #include <iostream>
 
 #include "index/predicate_index.hpp"
 #include "streamvbyte.h"
 
-void PredicateIndex::Index::Build(std::vector<std::pair<uint, uint>>& so_pairs) {
+void PredicateIndex::Index::Build(const std::vector<std::pair<uint, uint>>& so_pairs) {
+    s_set.reserve(so_pairs.size());
+    o_set.reserve(so_pairs.size());
     for (const auto& so : so_pairs) {
         s_set.push_back(so.first);
         o_set.push_back(so.second);
     }
-    std::sort(s_set.begin(), s_set.end());
+    tbb::parallel_sort(s_set.begin(), s_set.end());
     s_set.erase(std::unique(s_set.begin(), s_set.end()), s_set.end());
 
-    std::sort(o_set.begin(), o_set.end());
+    s_set.shrink_to_fit();
+    tbb::parallel_sort(o_set.begin(), o_set.end());
     o_set.erase(std::unique(o_set.begin(), o_set.end()), o_set.end());
-}
-
-void PredicateIndex::Index::BuildMap() {
-    for (uint i = 0; i < s_set.size(); i++)
-        sid2offset[s_set[i]] = i;
-
-    for (uint i = 0; i < o_set.size(); i++)
-        oid2offset[o_set[i]] = i;
-
-    std::vector<uint>().swap(s_set);
-    std::vector<uint>().swap(o_set);
+    o_set.shrink_to_fit();
 }
 
 PredicateIndex::PredicateIndex() {}
@@ -40,8 +38,8 @@ PredicateIndex::PredicateIndex(std::string file_path, uint max_predicate_id, boo
     else
         predicate_index_arrays_no_compress_ = MMap<uint>(index_path);
 
-    ps_sets_ = std::vector<std::span<uint>>(max_predicate_id_);
-    po_sets_ = std::vector<std::span<uint>>(max_predicate_id_);
+    ps_sets_ = std::make_unique<Slot[]>(max_predicate_id_);
+    po_sets_ = std::make_unique<Slot[]>(max_predicate_id_);
 
     std::vector<std::pair<uint, uint>> s_sizes, o_sizes;
     for (uint pid = 1; pid <= max_predicate_id_; pid++) {
@@ -81,61 +79,19 @@ void PredicateIndex::Build() {
 }
 
 void PredicateIndex::BuildPredicateIndex() {
-    std::vector<std::pair<uint, uint>> predicate_rank;
-    for (uint pid = 1; pid <= max_predicate_id_; pid++) {
-        pso_->at(pid).shrink_to_fit();
-        uint i = 0, size = pso_->at(pid).size();
-        for (; i < predicate_rank.size(); i++) {
-            if (predicate_rank[i].second <= size)
-                break;
-        }
-        predicate_rank.insert(predicate_rank.begin() + i, {pid, size});
-    }
-
-    std::deque<uint> task_queue;
-    std::mutex task_queue_mutex;
-    std::condition_variable task_queue_cv;
-    std::atomic<bool> task_queue_empty{false};
-
-    uint cpu_count = std::thread::hardware_concurrency();
-
-    for (uint i = 0; i < max_predicate_id_; i++)
-        task_queue.push_back(predicate_rank[i].first);
-
-    std::vector<std::thread> threads;
-    for (uint tid = 0; tid < cpu_count; tid++) {
-        threads.emplace_back(std::bind(&PredicateIndex::SubBuildPredicateIndex, this, &task_queue, &task_queue_mutex,
-                                       &task_queue_cv, &task_queue_empty));
-    }
-    for (auto& t : threads)
-        t.join();
-}
-
-void PredicateIndex::SubBuildPredicateIndex(std::deque<uint>* task_queue,
-                                            std::mutex* task_queue_mutex,
-                                            std::condition_variable* task_queue_cv,
-                                            std::atomic<bool>* task_queue_empty) {
-    while (true) {
-        std::unique_lock<std::mutex> lock(*task_queue_mutex);
-        while (task_queue->empty() && !task_queue_empty->load())
-            task_queue_cv->wait(lock);
-        if (task_queue->empty())
-            break;  // No more tasks
-
-        uint pid = task_queue->front();
-        task_queue->pop_front();
-        if (task_queue->empty()) {
-            task_queue_empty->store(true);
-        }
-        lock.unlock();
-
-        index_[pid - 1].Build(pso_->at(pid));
-    }
+    const auto& edges = *pso_;
+    std::vector<uint> order(max_predicate_id_);
+    std::iota(order.begin(), order.end(), 1u);
+    std::sort(order.begin(), order.end(), [&](uint a, uint b) { return edges.at(a).size() > edges.at(b).size(); });
+    tbb::task_arena(12).execute([&] {
+        tbb::parallel_for(size_t(0), order.size(), [&](size_t i) {
+            const uint pid = order[i];
+            index_[pid - 1].Build(edges.at(pid));
+        });
+    });
 }
 
 void PredicateIndex::StorePredicateIndexNoCompress() {
-    auto beg = std::chrono::high_resolution_clock::now();
-
     ulong predicate_index_arrays_file_size = 0;
     for (uint pid = 1; pid <= max_predicate_id_; pid++) {
         predicate_index_arrays_file_size += ulong(index_[pid - 1].s_set.size() * 4ul);
@@ -165,87 +121,37 @@ void PredicateIndex::StorePredicateIndexNoCompress() {
             arrays_file_offset++;
         }
 
-        index_[pid - 1].BuildMap();
     }
 
     predicate_index_mmap.CloseMap();
     predicate_index_arrays.CloseMap();
-
-    auto end = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double, std::milli> diff = end - beg;
-    std::cout << "store predicate index takes " << diff.count() << " ms.               " << std::endl;
 }
 
 void PredicateIndex::StorePredicateIndex() {
-    ulong predicate_index_file_size_ = max_predicate_id_ * 4 * 4;
-
-    MMap<uint> predicate_index = MMap<uint>(file_path_ + "predicate_index", predicate_index_file_size_);
-
-    ulong total_compressed_size = 0;
-    std::vector<std::pair<uint8_t*, uint>> compressed_ps_set(max_predicate_id_);
-    std::vector<std::pair<uint8_t*, uint>> compressed_po_set(max_predicate_id_);
-
-    std::vector<uint>* ps_set;
-    std::vector<uint>* po_set;
-    uint* set_buffer;
-    uint buffer_offset;
-    uint8_t* compressed_buffer;
-    ulong compressed_size;
-    uint last;
-    for (uint pid = 1; pid <= max_predicate_id_; pid++) {
-        ps_set = &index_[pid - 1].s_set;
-        po_set = &index_[pid - 1].o_set;
-
-        buffer_offset = 0;
-        last = 0;
-        set_buffer = new uint[ps_set->size()];
-        for (auto it = ps_set->begin(); it != ps_set->end(); it++) {
-            set_buffer[buffer_offset] = *it - last;
-            last = *it;
-            buffer_offset++;
-        }
-        compressed_buffer = new uint8_t[streamvbyte_max_compressedbytes(buffer_offset)];
-        compressed_size = streamvbyte_encode(set_buffer, buffer_offset, compressed_buffer);
-        predicate_index[(pid - 1) * 4 + 1] = ps_set->size();
-        compressed_ps_set[pid - 1] = {compressed_buffer, compressed_size};
-        total_compressed_size += compressed_size;
-        delete[] set_buffer;
-
-        buffer_offset = 0;
-        last = 0;
-        set_buffer = new uint[po_set->size()];
-        for (auto it = po_set->begin(); it != po_set->end(); it++) {
-            set_buffer[buffer_offset] = *it - last;
-            last = *it;
-            buffer_offset++;
-        }
-        compressed_buffer = new uint8_t[streamvbyte_max_compressedbytes(buffer_offset)];
-        compressed_size = streamvbyte_encode(set_buffer, buffer_offset, compressed_buffer);
-        predicate_index[(pid - 1) * 4 + 3] = po_set->size();
-        compressed_po_set[pid - 1] = {compressed_buffer, compressed_size};
-        total_compressed_size += compressed_size;
-        delete[] set_buffer;
-
-        index_[pid - 1].BuildMap();
+    MMap<uint> metadata(file_path_ + "predicate_index", max_predicate_id_ * 4ul * sizeof(uint));
+    std::ofstream arrays;
+    arrays.exceptions(std::ios::failbit | std::ios::badbit);
+    arrays.open(file_path_ + "predicate_index_arrays", std::ios::binary);
+    std::vector<uint> deltas;
+    std::vector<uint8_t> buffer;
+    size_t offset = 0;
+    auto store = [&](const std::vector<uint>& values) {
+        deltas.resize(values.size());
+        std::adjacent_difference(values.begin(), values.end(), deltas.begin());
+        buffer.resize(streamvbyte_max_compressedbytes(values.size()));
+        const auto bytes = streamvbyte_encode(deltas.data(), values.size(), buffer.data());
+        if (offset + bytes > UINT_MAX)
+            throw std::overflow_error("Predicate arrays exceed the 32-bit index format");
+        metadata.Write(offset);
+        metadata.Write(values.size());
+        arrays.write(reinterpret_cast<const char*>(buffer.data()), bytes);
+        offset += bytes;
+    };
+    for (const auto& entry : index_) {
+        store(entry.s_set);
+        store(entry.o_set);
     }
-
-    MMap<uint8_t> predicate_index_arrays = MMap<uint8_t>(file_path_ + "predicate_index_arrays", total_compressed_size);
-    for (uint pid = 1; pid <= max_predicate_id_; pid++) {
-        predicate_index[(pid - 1) * 4] = predicate_index_arrays.offset_;
-        for (uint i = 0; i < compressed_ps_set[pid - 1].second; i++)
-            predicate_index_arrays.Write(compressed_ps_set[pid - 1].first[i]);
-        delete[] compressed_ps_set[pid - 1].first;
-
-        predicate_index[(pid - 1) * 4 + 2] = predicate_index_arrays.offset_;
-        for (uint i = 0; i < compressed_po_set[pid - 1].second; i++)
-            predicate_index_arrays.Write(compressed_po_set[pid - 1].first[i]);
-        delete[] compressed_po_set[pid - 1].first;
-    }
-    std::vector<std::pair<uint8_t*, uint>>().swap(compressed_ps_set);
-    std::vector<std::pair<uint8_t*, uint>>().swap(compressed_po_set);
-
-    predicate_index.CloseMap();
-    predicate_index_arrays.CloseMap();
+    arrays.close();
 }
 
 void PredicateIndex::Store() {
@@ -255,111 +161,58 @@ void PredicateIndex::Store() {
         StorePredicateIndexNoCompress();
 }
 
-std::span<uint>& PredicateIndex::GetSSet(uint pid) {
-    if (ps_sets_[pid - 1].size() == 0) {
+std::span<uint>& PredicateIndex::LoadSet(Slot& slot, uint offset, uint length, uint count) {
+    std::call_once(slot.once, [&] {
         if (compress_predicate_index_) {
-            uint s_array_offset = predicate_index_mmap_[(pid - 1) * 4];
-            uint s_compressed_size = predicate_index_mmap_[(pid - 1) * 4 + 2] - s_array_offset;
-
-            uint8_t* compressed_buffer = new uint8_t[s_compressed_size];
-            for (uint i = 0; i < s_compressed_size; i++)
-                compressed_buffer[i] = predicate_index_arrays_[s_array_offset + i];
-
-            uint reco_size = predicate_index_mmap_[(pid - 1) * 4 + 1];
-            uint* recovdata = new uint[reco_size];
-
-            streamvbyte_decode(compressed_buffer, recovdata, reco_size);
-            delete[] compressed_buffer;
-
-            for (uint i = 1; i < reco_size; i++)
-                recovdata[i] += recovdata[i - 1];
-
-            ps_sets_[pid - 1] = std::span<uint>(recovdata, reco_size);
-
+            auto data = std::make_unique_for_overwrite<uint[]>(count);
+            // The SIMD decoder may read up to STREAMVBYTE_PADDING past the input.
+            const auto* src = predicate_index_arrays_.map_ + offset;
+            std::vector<uint8_t> padded;
+            if (size_t(offset) + length + STREAMVBYTE_PADDING > predicate_index_arrays_.size_) {
+                padded.resize(size_t(length) + STREAMVBYTE_PADDING);
+                std::copy_n(src, length, padded.begin());
+                src = padded.data();
+            }
+            streamvbyte_decode(src, data.get(), count);
+            for (uint i = 1; i < count; ++i)
+                data[i] += data[i - 1];
+            slot.data = std::move(data);
+            slot.view = {slot.data.get(), count};
         } else {
-            uint s_array_offset = predicate_index_mmap_[(pid - 1) * 2];
-            uint s_array_size = predicate_index_mmap_[(pid - 1) * 2 + 1] - s_array_offset;
-
-            uint* set = new uint[s_array_size];
-            for (uint i = 0; i < s_array_size; i++)
-                set[i] = predicate_index_arrays_no_compress_[s_array_offset + i];
-
-            ps_sets_[pid - 1] = std::span<uint>(set, s_array_size);
+            slot.view = {predicate_index_arrays_no_compress_.map_ + offset, count};
         }
-    }
-    return ps_sets_[pid - 1];
-};
+    });
+    return slot.view;
+}
+
+std::span<uint>& PredicateIndex::GetSSet(uint pid) {
+    const uint base = (pid - 1) * (compress_predicate_index_ ? 4 : 2);
+    const uint start = predicate_index_mmap_[base];
+    const uint end = predicate_index_mmap_[base + (compress_predicate_index_ ? 2 : 1)];
+    return LoadSet(ps_sets_[pid - 1], start, end - start, GetSSetSize(pid));
+}
 
 std::span<uint>& PredicateIndex::GetOSet(uint pid) {
-    if (po_sets_[pid - 1].size() == 0) {
-        if (compress_predicate_index_) {
-            uint o_array_offset = predicate_index_mmap_[(pid - 1) * 4 + 2];
-            uint o_compressed_size;
-            if (pid != max_predicate_id_)
-                o_compressed_size = predicate_index_mmap_[pid * 4] - o_array_offset;
-            else
-                o_compressed_size = predicate_index_arrays_.size_ - o_array_offset;
-
-            uint8_t* compressed_buffer = new uint8_t[o_compressed_size];
-            for (uint i = 0; i < o_compressed_size; i++)
-                compressed_buffer[i] = predicate_index_arrays_[o_array_offset + i];
-
-            uint reco_size = predicate_index_mmap_[(pid - 1) * 4 + 3];
-            uint* recovdata = new uint[reco_size];
-            streamvbyte_decode(compressed_buffer, recovdata, reco_size);
-            delete[] compressed_buffer;
-
-            for (uint i = 1; i < reco_size; i++)
-                recovdata[i] += recovdata[i - 1];
-
-            po_sets_[pid - 1] = std::span<uint>(recovdata, reco_size);
-        } else {
-            uint o_array_offset = predicate_index_mmap_[(pid - 1) * 2 + 1];
-            uint o_array_size;
-            if (pid != max_predicate_id_)
-                o_array_size = predicate_index_mmap_[pid * 2] - o_array_offset;
-            else
-                o_array_size = predicate_index_mmap_.size_ / 4 - o_array_offset;
-
-            uint* set = new uint[o_array_size];
-            for (uint i = 0; i < o_array_size; i++)
-                set[i] = predicate_index_arrays_no_compress_[o_array_offset + i];
-
-            po_sets_[pid - 1] = std::span<uint>(set, set + o_array_size);
-        }
-    }
-    return po_sets_[pid - 1];
+    const uint stride = compress_predicate_index_ ? 4 : 2;
+    const uint start = predicate_index_mmap_[pid * stride - stride / 2];
+    const uint end = pid < max_predicate_id_ ? predicate_index_mmap_[pid * stride]
+                     : compress_predicate_index_ ? predicate_index_arrays_.size_
+                                                 : predicate_index_arrays_no_compress_.size_ / sizeof(uint);
+    return LoadSet(po_sets_[pid - 1], start, end - start, GetOSetSize(pid));
 }
 
 uint PredicateIndex::GetSSetSize(uint pid) {
-    if (ps_sets_[pid - 1].size() == 0) {
-        uint s_array_size;
-        if (compress_predicate_index_) {
-            s_array_size = predicate_index_mmap_[(pid - 1) * 4 + 1];
-        } else {
-            uint s_array_offset = predicate_index_mmap_[(pid - 1) * 2];
-            s_array_size = predicate_index_mmap_[(pid - 1) * 2 + 1] - s_array_offset;
-        }
-        return s_array_size;
-    }
-    return ps_sets_[pid - 1].size();
+    if (compress_predicate_index_)
+        return predicate_index_mmap_[(pid - 1) * 4 + 1];
+    return predicate_index_mmap_[pid * 2 - 1] - predicate_index_mmap_[pid * 2 - 2];
 }
 
 uint PredicateIndex::GetOSetSize(uint pid) {
-    if (po_sets_[pid - 1].size() == 0) {
-        uint o_array_size;
-        if (compress_predicate_index_) {
-            o_array_size = predicate_index_mmap_[(pid - 1) * 4 + 3];
-        } else {
-            uint o_array_offset = predicate_index_mmap_[(pid - 1) * 2 + 1];
-            if (pid != max_predicate_id_)
-                o_array_size = predicate_index_mmap_[pid * 2] - o_array_offset;
-            else
-                o_array_size = predicate_index_mmap_.size_ / 4 - o_array_offset;
-        }
-        return o_array_size;
-    }
-    return po_sets_[pid - 1].size();
+    if (compress_predicate_index_)
+        return predicate_index_mmap_[pid * 4 - 1];
+    const uint end = pid < max_predicate_id_ ? predicate_index_mmap_[pid * 2]
+                                             : predicate_index_arrays_no_compress_.size_ / sizeof(uint);
+    return end - predicate_index_mmap_[pid * 2 - 1];
 }
 
 void PredicateIndex::Close() {
@@ -369,6 +222,6 @@ void PredicateIndex::Close() {
     else
         predicate_index_arrays_no_compress_.CloseMap();
 
-    std::vector<std::span<uint>>().swap(ps_sets_);
-    std::vector<std::span<uint>>().swap(po_sets_);
+    ps_sets_.reset();
+    po_sets_.reset();
 }

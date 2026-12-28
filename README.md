@@ -58,7 +58,16 @@ Or use the `build.sh` script to build this project directly
 ### Build Database
 
 ```bash
-./bin/apex build -d <DATABASE_PATH> -f <RDF_DATA_FILE>
+./bin/apex build -d <DATABASE_NAME> -f <RDF_DATA_FILE>
+```
+
+The builder reads uncompressed N-Triples and writes the dictionary and index
+under `./DB_DATA_ARCHIVE/<DATABASE_NAME>/` in the current working directory.
+For example, run the following from the project root to build a new WDBench
+database inside `data/` when the uncompressed file is available.
+
+```bash
+(cd data && ../bin/apex build -d wdbench -f truthy_direct_properties.nt)
 ```
 
 ### Query Database

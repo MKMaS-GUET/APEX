@@ -9,16 +9,16 @@ SPARQLLexer::SPARQLLexer(std::string raw_sparql_string)
       is_token_finish_(false) {}
 
 SPARQLLexer::TokenT SPARQLLexer::GetNextTokenType() {
-    if (is_token_finish_)
-        return TokenT::kNone;
-
     if (PutBack_ != TokenT::kNone) {
         auto ret_value = PutBack_;
         PutBack_ = TokenT::kNone;
         return ret_value;
     }
 
-    while (HasNext()) {
+    if (is_token_finish_)
+        return TokenT::kEof;
+
+    while (!AtEnd()) {
         is_token_finish_ = false;
         token_start_pos_ = current_pos_;
         switch (*(current_pos_++)) {
@@ -75,14 +75,16 @@ SPARQLLexer::TokenT SPARQLLexer::GetNextTokenType() {
                 token_stop_pos_ = current_pos_;
                 return TokenT::kEqual;
             case '!':
-                if (*current_pos_ == '=') {
+                if (!AtEnd() && *current_pos_ == '=') {
+                    ++current_pos_;
                     token_stop_pos_ = current_pos_;
                     return TokenT::kNotEqual;
                 }
+                token_stop_pos_ = current_pos_;
                 is_token_finish_ = true;
                 return TokenT::kError;
             case '>':
-                if (*current_pos_ == '=') {
+                if (!AtEnd() && *current_pos_ == '=') {
                     ++current_pos_;
                     token_stop_pos_ = current_pos_;
                     return TokenT::kGreaterOrEq;
@@ -90,42 +92,41 @@ SPARQLLexer::TokenT SPARQLLexer::GetNextTokenType() {
                 token_stop_pos_ = current_pos_;
                 return TokenT::kGreater;
             case '<':
-                if (*current_pos_ == '=') {
+                if (!AtEnd() && *current_pos_ == '=') {
                     ++current_pos_;
                     token_stop_pos_ = current_pos_;
                     return TokenT::kLessOrEq;
-                } else if (*current_pos_ == ' ') {
+                } else if (!AtEnd() && *current_pos_ == ' ') {
                     token_stop_pos_ = current_pos_;
                     return TokenT::kLess;
                 }
-                while (HasNext() && IsLegalIRIInnerCharacter(*current_pos_)) {
+                while (!AtEnd() && IsLegalIRIInnerCharacter(*current_pos_)) {
                     if (*(current_pos_++) == '>') {
                         token_stop_pos_ = current_pos_;
                         return TokenT::kIRI;
                     }
                 }
+                token_stop_pos_ = current_pos_;
                 is_token_finish_ = true;
                 return TokenT::kError;
             case '"':
-                while (HasNext()) {
+                while (!AtEnd()) {
                     if (*(current_pos_++) == '"') {
-                        if (*(current_pos_) == '@' || *(current_pos_) == '^') {
-                            while (HasNext()) {
-                                if (*(current_pos_++) == ' ') {
-                                    token_stop_pos_ = current_pos_;
-                                    token_stop_pos_--;
-                                    return TokenT::kString;
-                                }
+                        if (!AtEnd() && (*current_pos_ == '@' || *current_pos_ == '^')) {
+                            while (!AtEnd() && *current_pos_ != ' ' && *current_pos_ != '\t' &&
+                                   *current_pos_ != '\r' && *current_pos_ != '\n' && *current_pos_ != '}') {
+                                ++current_pos_;
                             }
                         }
                         token_stop_pos_ = current_pos_;
                         return TokenT::kString;
                     }
                 }
+                token_stop_pos_ = current_pos_;
                 is_token_finish_ = true;
                 return TokenT::kError;
             case '?':
-                while (HasNext() && IsLegalVariableCharacter(*current_pos_)) {
+                while (!AtEnd() && IsLegalVariableCharacter(*current_pos_)) {
                     ++current_pos_;
                 }
                 token_stop_pos_ = current_pos_;
@@ -141,13 +142,13 @@ SPARQLLexer::TokenT SPARQLLexer::GetNextTokenType() {
             case '8':
             case '9':
                 // 整数部分
-                while (HasNext() && IsLegalNumericalCharacter(*current_pos_)) {
+                while (!AtEnd() && IsLegalNumericalCharacter(*current_pos_)) {
                     ++current_pos_;
                 }
-                if (*current_pos_ == '.') {
+                if (!AtEnd() && *current_pos_ == '.') {
                     ++current_pos_;
                     // 小数部分
-                    while (HasNext() && IsLegalNumericalCharacter(*current_pos_)) {
+                    while (!AtEnd() && IsLegalNumericalCharacter(*current_pos_)) {
                         ++current_pos_;
                     }
                 }
@@ -155,14 +156,17 @@ SPARQLLexer::TokenT SPARQLLexer::GetNextTokenType() {
                 return TokenT::kNumber;
             default:
                 // Identifier：1.关键字 2.用户自定义变量
-                while (HasNext() && IsLegalIdentifierCharacter(*current_pos_)) {
+                while (!AtEnd() && IsLegalIdentifierCharacter(*current_pos_)) {
                     ++current_pos_;
                 }
                 token_stop_pos_ = current_pos_;
                 return TokenT::kIdentifier;
         }
     }
-    return TokenT::kIdentifier;
+    token_start_pos_ = current_pos_;
+    token_stop_pos_ = current_pos_;
+    is_token_finish_ = true;
+    return TokenT::kEof;
 }
 
 std::string SPARQLLexer::GetCurrentTokenValue() const {

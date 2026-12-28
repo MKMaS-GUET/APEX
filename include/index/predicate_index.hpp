@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -21,12 +22,7 @@ class PredicateIndex {
         std::vector<uint> s_set;
         std::vector<uint> o_set;
 
-        phmap::flat_hash_map<uint, uint> sid2offset;
-        phmap::flat_hash_map<uint, uint> oid2offset;
-
-        void Build(std::vector<std::pair<uint, uint>>& so_pairs);
-
-        void BuildMap();
+        void Build(const std::vector<std::pair<uint, uint>>& so_pairs);
     };
 
     enum Type { kPO, kPS };
@@ -43,15 +39,17 @@ class PredicateIndex {
     MMap<uint> predicate_index_mmap_;
     MMap<uint> predicate_index_arrays_no_compress_;
     MMap<uint8_t> predicate_index_arrays_;
-    std::vector<std::span<uint>> ps_sets_;
-    std::vector<std::span<uint>> po_sets_;
+    struct Slot {
+        std::once_flag once;
+        std::unique_ptr<uint[]> data;
+        std::span<uint> view;
+    };
+    std::unique_ptr<Slot[]> ps_sets_;
+    std::unique_ptr<Slot[]> po_sets_;
+
+    std::span<uint>& LoadSet(Slot& slot, uint offset, uint length, uint count);
 
     void BuildPredicateIndex();
-
-    void SubBuildPredicateIndex(std::deque<uint>* task_queue,
-                                std::mutex* task_queue_mutex,
-                                std::condition_variable* task_queue_cv,
-                                std::atomic<bool>* task_queue_empty);
 
     void StorePredicateIndexNoCompress();
 

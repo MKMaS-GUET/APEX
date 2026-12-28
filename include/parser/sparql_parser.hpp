@@ -31,10 +31,10 @@ class SPARQLParser {
         enum ValueType { kInteger, kDouble, kString, kFunction, kNone };
         enum Position { kSubject, kPredicate, kObject, kShared };
 
-        Type type;
-        ValueType literal_type;
+        Type type = Type::kBlank;
+        ValueType literal_type = ValueType::kNone;
         std::string value;
-        Position position;
+        Position position = Position::kShared;
 
         Term();
 

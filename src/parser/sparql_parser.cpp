@@ -142,18 +142,18 @@ void SPARQLParser::parse() {
     ParseLimit();
 
     // 如果 select 后是 *，则查询结果的变量应该是三元组中出现的变量
-    if (project_variables_[0] == "*") {
+    if (!project_variables_.empty() && project_variables_[0] == "*") {
         project_variables_.clear();
         std::set<std::string> variables_set;
         for (const auto& item : triple_patterns_) {
             const auto& s = item.subject.value;
             const auto& p = item.predicate.value;
             const auto& o = item.object.value;
-            if (s[0] == '?')
+            if (!s.empty() && s[0] == '?')
                 variables_set.insert(s);
-            if (p[0] == '?')
+            if (!p.empty() && p[0] == '?')
                 variables_set.insert(p);
-            if (o[0] == '?')
+            if (!o.empty() && o[0] == '?')
                 variables_set.insert(o);
         }
         project_variables_.assign(variables_set.begin(), variables_set.end());
@@ -302,8 +302,7 @@ void SPARQLParser::ParseGroupGraphPattern() {
         if (token_t == SPARQLLexer::TokenT::kLCurly) {
             sparql_lexer_.PutBack(token_t);
             ParseGroupGraphPattern();
-        } else if (token_t == SPARQLLexer::TokenT::kIdentifier && sparql_lexer_.IsKeyword("optional") &&
-                   sparql_lexer_.IsKeyword("OPTIONAL")) {
+        } else if (token_t == SPARQLLexer::TokenT::kIdentifier && sparql_lexer_.IsKeyword("optional")) {
             if (sparql_lexer_.GetNextTokenType() != SPARQLLexer::TokenT::kLCurly) {
                 throw ParserException("Except : '{'");
             }
@@ -311,13 +310,14 @@ void SPARQLParser::ParseGroupGraphPattern() {
             if (sparql_lexer_.GetNextTokenType() != SPARQLLexer::TokenT::kRCurly) {
                 throw ParserException("Except : '}'");
             }
-        } else if (token_t == SPARQLLexer::TokenT::kIdentifier && sparql_lexer_.IsKeyword("filter") &&
-                   sparql_lexer_.IsKeyword("FILTER")) {
+        } else if (token_t == SPARQLLexer::TokenT::kIdentifier && sparql_lexer_.IsKeyword("filter")) {
             ParseFilter();
         } else if (token_t == SPARQLLexer::TokenT::kRCurly) {
             break;
-        } else if (token_t == SPARQLLexer::TokenT::kEof) {
+        } else if (token_t == SPARQLLexer::TokenT::kEof || token_t == SPARQLLexer::TokenT::kNone) {
             throw ParserException("Unexpect EOF");
+        } else if (token_t == SPARQLLexer::TokenT::kError) {
+            throw ParserException("Lexical error in group graph pattern");
         } else {
             sparql_lexer_.PutBack(token_t);
             ParseBasicGraphPattern(false);
@@ -415,12 +415,12 @@ SPARQLParser::Term SPARQLParser::MakeFunctionLiteral(std::string literal) {
 }
 
 SPARQLParser::SPARQLParser(const SPARQLLexer& sparql_lexer)
-    : limit_(__UINT32_MAX__), sparql_lexer_(sparql_lexer), project_modifier_(ProjectModifier::Type::None) {
+    : limit_(SIZE_MAX), sparql_lexer_(sparql_lexer), project_modifier_(ProjectModifier::Type::None) {
     parse();
 }
 
 SPARQLParser::SPARQLParser(std::string input_string)
-    : limit_(__UINT32_MAX__),
+    : limit_(SIZE_MAX),
       sparql_lexer_(SPARQLLexer(std::move(input_string))),
       project_modifier_(ProjectModifier::Type::None) {
     parse();

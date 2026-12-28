@@ -13,12 +13,26 @@
 
 using Position = SPARQLParser::Term::Position;
 
+// VI-C ablation modes. The normal executor enables both optimizations.
+enum class RedundancyMode { FullTraversal, DependencySource, SourceAndBloom };
+
+struct TraversalStats {
+    uint64_t bindings = 0;
+    uint64_t candidate_values = 0;
+    uint64_t filters = 0;
+    std::atomic<uint64_t> rejected{0};
+};
+
 class SubQueryExecutor {
+    RedundancyMode mode_ = RedundancyMode::SourceAndBloom;
+    TraversalStats* stats_ = nullptr;
+
    private:
     uint max_threads_ = 32;
     bool is_cycle_ = false;
-    bool zero_result_;
-    uint variable_id_;
+    bool bounded_edge_ = false;
+    bool zero_result_ = false;
+    uint variable_id_ = 0;
 
     std::shared_ptr<IndexRetriever> index_;
     PreProcessor pre_processor_;
@@ -29,39 +43,27 @@ class SubQueryExecutor {
 
     std::vector<ResultMap> result_map_;
     std::vector<std::vector<std::pair<uint, uint>>> result_relation_;
-    ResultGenerator* result_generator_;
+    ResultGenerator* result_generator_ = nullptr;
 
-    uint result_limit_;
-    uint batch_size_;
-    std::pair<uint, uint> first_variable_range_;
-    uint first_variable_result_len_;
+    uint64_t result_limit_ = UINT64_MAX;
+    size_t batch_size_ = 0;
+    std::pair<size_t, size_t> first_variable_range_{0, 0};
+    size_t first_variable_result_len_ = SIZE_MAX;
 
-    bool ordering_complete_;
-    bool use_order_generator_;
+    bool ordering_complete_ = false;
+    bool use_order_generator_ = false;
 
-    std::chrono::duration<double, std::milli> execute_cost_;
-    std::chrono::duration<double, std::milli> build_group_cost_;
+    std::chrono::duration<double, std::milli> execute_cost_{0};
+    std::chrono::duration<double, std::milli> build_group_cost_{0};
 
-    long CPG_value_size;
-    long CPG_total_size;
+    long CPG_value_size = 0;
+    long CPG_total_size = 0;
 
-    void UpdateStatus(std::string variable, uint result_len);
+    void UpdateStatus(std::string variable, uint64_t result_len);
 
-    uint FirstVariableJoin(std::vector<Variable*> vars, ResultMap& result);
-
-    uint JoinWorker(const std::vector<Variable*>& vars,
-                    std::vector<VariableGroup*>& variable_groups,
-                    ResultMap& result,
-                    VariableGroup::iterator begin_it,
-                    VariableGroup::iterator end_it,
-                    uint target_group_idx,
-                    uint var_cnt,
-                    uint key_cnt);
-
-    uint ParallelJoin(std::vector<Variable*> vars,
-                      std::vector<VariableGroup*> variable_groups,
-                      ResultMap& result,
-                      bool use_work_sharing);
+    uint64_t FirstVariableJoin(const std::vector<Variable*>& vars, ResultMap& result);
+    uint64_t ParallelJoin(const std::vector<Variable*>& vars,
+                          const std::vector<VariableGroup*>& groups, ResultMap& result);
 
     std::vector<VariableGroup::Group> GetVariableGroup();
 
@@ -73,7 +75,7 @@ class SubQueryExecutor {
     SubQueryExecutor(std::shared_ptr<IndexRetriever> index,
                      const std::vector<SPARQLParser::TriplePattern>& triple_partterns,
                      bool is_cycle,
-                     uint limit,
+                     uint64_t limit,
                      bool use_order_generator,
                      uint max_threads);
 
@@ -81,19 +83,21 @@ class SubQueryExecutor {
 
     std::string NextVarieble();
 
-    uint ProcessNextVariable(std::string variable);
+    std::string ResolveNextVariable(const std::string& requested);
+
+    uint64_t ProcessNextVariable(std::string variable);
 
     void PostProcess();
 
     void Reset();
 
-    void Query();
+    void Query(RedundancyMode mode = RedundancyMode::SourceAndBloom, TraversalStats* stats = nullptr);
 
     std::pair<ResultGenerator::iterator, ResultGenerator::iterator> ResultsIter();
 
     bool UpdateFirstVariableRange();
 
-    uint ResultSize();
+    uint64_t ResultSize();
 
     double preprocess_cost();
 

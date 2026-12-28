@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <iostream>
 #include <variant>
 #include <vector>
@@ -24,23 +25,25 @@ enum Map { kSubjectMap, kPredicateMap, kObjectMap, kSharedMap };
 class Dictionary {
     template <typename T>
     class Node {
-        T* offsets_;
+        std::unique_ptr<T[]> offsets_;
         ulong size_;
         MMap<char> node_file_;
 
        public:
-        Node() : offsets_(0), size_(0) {}
-        Node(std::string node_path) : offsets_(0), size_(0) {
+        Node() : offsets_(nullptr), size_(0) {}
+        Node(std::string node_path) : offsets_(nullptr), size_(0) {
             auto [data, size] = LoadAndDecompress(node_path + "/id2offset");
 
-            if (size == 0)
+            if (size == 0) {
+                delete[] data;
                 return;
+            }
 
             size_ = size;
             if (sizeof(T) == 4) {
-                offsets_ = reinterpret_cast<T*>(data);
+                offsets_.reset(reinterpret_cast<T*>(data));
             } else if (sizeof(T) == 8) {
-                offsets_ = new T[size_ / 2];
+                offsets_ = std::make_unique_for_overwrite<T[]>(size_ / 2);
                 uint id = 0;
                 for (ulong i = 0; i < size_; i++) {
                     if (i % 2 == 0) {
@@ -92,7 +95,7 @@ class Dictionary {
 
     bool LoadPredicate(std::vector<std::string>& id2predicate, hash_map<std::string, uint>& predicate2id);
 
-    long binarySearch(MMap<std::size_t> arr, long length, std::size_t target);
+    long binarySearch(MMap<std::size_t>& arr, long length, std::size_t target);
 
     uint Find(Map map, const std::string& str);
 

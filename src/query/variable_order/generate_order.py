@@ -32,7 +32,6 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
             break
 
         query_graph = json.loads(msg)
-        # logger.info(f"Step {step_count} query graph: {query_graph}")
 
         # --- 模型前向 (不需要梯度) ---
         with torch.no_grad():
@@ -45,6 +44,10 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
                 candidate_indices = valid_indices
             else:
                 candidate_indices = invalid_indices
+            if not candidate_indices:
+                service.send_message("none")
+                service.receive_message()
+                continue
 
             candidate_logits = action_logits[candidate_indices]
             dist = Categorical(logits=candidate_logits)
@@ -61,7 +64,7 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
         # 环境交互
         selected_vertex = query_graph["vertices"][action_idx]
         service.send_message(selected_vertex)
-        reward_tuple = eval(service.receive_message())
+        reward_tuple = json.loads(service.receive_message())
 
         # 存储数据
         states.append(query_graph.copy())
@@ -73,9 +76,6 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
         values.append(value.squeeze(-1))  # 保证是 [ ]
 
         step_count += 1
-        logger.info(
-            f"Selected vertex {selected_vertex}, Reward: {reward_tuple, validate_reward}"
-        )
 
     if not states:
         logger.warning("No data collected in this episode.")
@@ -193,7 +193,7 @@ def train_episode(service, model, optimizer, len_reward_rms, time_reward_rms, de
 
     # --- 5. 日志 ---
     total_reward = sum(rewards)
-    logger.info(
+    logger.debug(
         f"Episode finished: Steps={step_count}, Total Reward={total_reward:.4f}, "
         f"Avg Policy Loss={np.mean(policy_losses):.4f}, "
         f"Avg Value Loss={np.mean(value_losses):.4f}, "
@@ -219,7 +219,7 @@ def select_vertex_gnn(
     if len(candidate_indices) == 0:
         candidate_indices = [i for i, s in enumerate(vertex_status) if s == 0]
     if not candidate_indices:
-        return None, empty_timing
+        return "none", empty_timing
     if len(candidate_indices) == 1:
         return vertices[candidate_indices[0]], empty_timing
 
@@ -255,8 +255,9 @@ def test():
     query_counter = 0
 
     while True:
-        print("-------------------------------------")
         msg = service.receive_message()
+        if msg == "test end":
+            break
         if msg == "start":
             query_counter += 1
             query_totals = {"edge_mlp": 0.0, "gcn_encode": 0.0, "actor_head": 0.0}
@@ -284,7 +285,6 @@ def test():
                         )
                     break
                 query_graph = json.loads(msg)
-                print(query_graph)
                 next_variable, timing = select_vertex_gnn(
                     query_graph, model, timing_enabled=TIMING_ENABLED
                 )
@@ -299,7 +299,6 @@ def test():
                     )
                 response = str(next_variable)
                 service.send_message(response)
-                print("Select:", next_variable)
 
 
 # 设置日志
@@ -308,22 +307,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# set_seed(42)
-
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logger.info(f"Using device: {device}")
 
-TIMING_ENABLED = True
+TIMING_ENABLED = False
 UDS_CPP_PATH = "/tmp/apex_cpp.sock"
 UDS_PY_PATH = "/tmp/apex_py.sock"
 
 service = uds_service.UDSService(UDS_PY_PATH, UDS_CPP_PATH)
 max_id = int(service.receive_message())
-
-# max_id = 8604
-# wdbench 8604
-# wgpb 2101
-# dbpedia 68687
 
 model = GraphActorCritic(device, max_id=max_id).to(device)
 len_reward_rms = RunningMeanStd()
@@ -332,7 +324,6 @@ time_reward_rms = RunningMeanStd()
 actor_params = list(model.actor.parameters())
 critic_params = list(model.critic.parameters())
 
-# wgpb -> wdbench: 1e-5
 optimizer = torch.optim.Adam(
     [
         {"params": actor_params, "lr": 1e-4},
@@ -340,10 +331,11 @@ optimizer = torch.optim.Adam(
     ]
 )
 
+episodes = 0
 while not train_episode(
     service, model, optimizer, len_reward_rms, time_reward_rms, device
 ):
-    pass
+    episodes += 1
 
-print("training ends")
+logger.info(f"Training finished ({episodes} episodes).")
 test()

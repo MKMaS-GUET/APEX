@@ -4,7 +4,9 @@
 #include "index/cs_daa_map.hpp"
 #include "index/daas.hpp"
 #include "streamvbyte.h"
-#include "utils/bitset.hpp"
+#include <numeric>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include "utils/mmap.hpp"
 #include "utils/vbyte.hpp"
 
@@ -32,123 +34,105 @@ IndexBuilder::IndexBuilder(std::string db_name, std::string data_file) {
     pso_ = std::make_shared<hash_map<uint, std::vector<std::pair<uint, uint>>>>();
 }
 
-void IndexBuilder::BuildCharacteristicSet(std::vector<uint>& c_set_id,
-                                          std::vector<uint>& c_set_size,
-                                          Permutation permutation) {
-    uint entity_cnt;
-    if (permutation == Permutation::kSPO)
-        entity_cnt = dict_.shared_cnt() + dict_.subject_cnt();
-    else
-        entity_cnt = dict_.shared_cnt() + dict_.object_cnt();
-
-    std::vector<std::vector<uint>> predicate_sets = std::vector<std::vector<uint>>(entity_cnt);
-
-    // build predicate_sets
-    for (uint pid = 1; pid <= dict_.predicate_cnt(); pid++) {
-        for (auto it = pso_->at(pid).begin(); it != pso_->at(pid).end(); it++) {
-            uint id;
-            if (permutation == Permutation::kSPO) {
-                id = it->first;
-            } else {
-                id = it->second;
-                if (id > dict_.shared_cnt())
-                    id -= dict_.subject_cnt();
-            }
-            if (predicate_sets[id - 1].size() == 0 || predicate_sets[id - 1].back() != pid)
-                predicate_sets[id - 1].push_back(pid);
+void IndexBuilder::BuildCharacteristicSet(DAAs::Rows& rows, std::vector<uint>& ids, Permutation permutation) {
+    CharacteristicSet::Trie trie;
+    std::vector<std::pair<uint8_t*, uint>> compressed;
+    std::vector<uint> lengths;
+    std::vector<uint> predicates;
+    // Many entities share short identical predicate sets. Verify the entire
+    // key on a cache hit, so collisions only cause another trie lookup.
+    struct Recent {
+        std::vector<uint> key;
+        uint id = 0;
+    };
+    std::vector<Recent> cache(1 << 16);
+    ids.resize(rows.offsets.size() - 1);
+    for (size_t row = 0; row < ids.size(); ++row) {
+        predicates.clear();
+        for (const auto& [pid, rank] : rows[row]) {
+            if (predicates.empty() || predicates.back() != pid)
+                predicates.push_back(pid);
+        }
+        size_t hash = 0;
+        for (uint pid : predicates)
+            hash = hash * 65599 + pid;
+        auto& recent = cache[hash % cache.size()];
+        if (recent.id && recent.key == predicates) {
+            ids[row] = recent.id;
+            continue;
+        }
+        ids[row] = trie.Insert(predicates);
+        recent.key = predicates;
+        recent.id = ids[row];
+        if (ids[row] > compressed.size()) {
+            std::adjacent_difference(predicates.begin(), predicates.end(), predicates.begin());
+            compressed.push_back(Compress(predicates.data(), predicates.size()));
+            lengths.push_back(predicates.size());
         }
     }
-
-    CharacteristicSet::Trie trie = CharacteristicSet::Trie();
-    uint max_id = 0;
-    uint present_id;
-
-    std::vector<std::pair<uint8_t*, uint>> compressed_sets;
-    std::vector<uint> original_size;
-
-    c_set_id = std::vector<uint>(entity_cnt);
-    c_set_size = std::vector<uint>(entity_cnt);
-    for (uint set_id = 0; set_id < predicate_sets.size(); set_id++) {
-        present_id = trie.Insert(predicate_sets[set_id]);
-        c_set_id[set_id] = present_id;
-        c_set_size[set_id] = predicate_sets[set_id].size();
-        if (present_id > max_id) {
-            max_id = present_id;
-            uint last = 0;
-            for (uint i = 0; i < predicate_sets[set_id].size() - 1; i++) {
-                last += predicate_sets[set_id][i];
-                predicate_sets[set_id][i + 1] -= last;
-            }
-            auto compressed_set = Compress(predicate_sets[set_id].data(), predicate_sets[set_id].size());
-            compressed_sets.push_back(compressed_set);
-            original_size.push_back(predicate_sets[set_id].size());
-        }
-    }
-    trie.~Trie();
-
-    std::vector<std::vector<uint>>().swap(predicate_sets);
-
-    std::string file_name = (permutation == Permutation::kSPO) ? "s_c_sets" : "o_c_sets";
-    CharacteristicSet c_set = CharacteristicSet(db_index_path_ + file_name, false);
-    c_set.Build(compressed_sets, original_size);
+    const auto name = permutation == Permutation::kSPO ? "s_c_sets" : "o_c_sets";
+    CharacteristicSet(db_index_path_ + name, false).Build(compressed, lengths);
+    for (auto& entry : compressed)
+        delete[] entry.first;
 }
 
-void IndexBuilder::BuildEntitySets(PredicateIndex& predicate_index,
-                                   std::vector<uint>& c_set_size,
-                                   std::vector<std::vector<std::vector<uint>>>& entity_set,
-                                   Permutation permutation) {
-    uint entity_cnt = c_set_size.size();
-    // (s, p) or (o, p) 's o/s set
-    entity_set.reserve(entity_cnt);
-    for (uint i = 0; i < entity_cnt; i++)
-        entity_set.push_back(std::vector<std::vector<uint>>(c_set_size[i]));
+DAAs::Rows IndexBuilder::BuildEntitySets(PredicateIndex& predicate_index, Permutation permutation) {
+    const bool spo = permutation == Permutation::kSPO;
+    const uint shared = dict_.shared_cnt();
+    const uint subjects = dict_.subject_cnt();
+    const uint entities = shared + (spo ? subjects : dict_.object_cnt());
+    auto row = [&](uint s, uint o) {
+        return (spo ? s : (o > shared ? o - subjects : o)) - 1;
+    };
 
-    std::vector<uint> p_offset = std::vector<uint>(entity_cnt);
+    DAAs::Rows rows;
+    rows.offsets.resize(size_t(entities) + 1);
+    for (const auto& [pid, edges] : *pso_)
+        for (const auto& [s, o] : edges)
+            ++rows.offsets[row(s, o)];
+    std::partial_sum(rows.offsets.begin(), rows.offsets.end(), rows.offsets.begin());
+    rows.edges.resize(rows.offsets.back());
 
-    Bitset bitset;
-    for (uint pid = 1; pid <= dict_.predicate_cnt(); pid++) {
-        bitset = Bitset(pso_->at(pid).size() / 2);
-        for (auto it = pso_->at(pid).begin(); it != pso_->at(pid).end(); it++) {
-            auto [sid, oid] = *it;
-            if (permutation == Permutation::kSPO) {
-                oid = predicate_index.index_[pid - 1].oid2offset[oid];
-                if (bitset.Get(sid))
-                    entity_set[sid - 1][p_offset[sid - 1] - 1].push_back(oid);
-                else {
-                    entity_set[sid - 1][p_offset[sid - 1]].push_back(oid);
-                    bitset.Set(sid);
-                    p_offset[sid - 1]++;
-                }
-            } else {
-                sid = predicate_index.index_[pid - 1].sid2offset[sid];
-                if (oid > dict_.shared_cnt())
-                    oid -= dict_.subject_cnt();
-                if (bitset.Get(oid))
-                    entity_set[oid - 1][p_offset[oid - 1] - 1].push_back(sid);
-                else {
-                    entity_set[oid - 1][p_offset[oid - 1]].push_back(sid);
-                    bitset.Set(oid);
-                    p_offset[oid - 1]++;
-                }
-            }
+    // Fill backwards from inclusive ends. Each cursor becomes the row's start.
+    // Only neighbors in the current predicate are looked up, so one scratch
+    // rank array suffices for every predicate without clearing it between uses.
+    auto ranks = std::make_unique_for_overwrite<uint[]>(size_t(dict_.max_id()) + 1);
+    for (uint pid = dict_.predicate_cnt(); pid > 0; --pid) {
+        auto& index = predicate_index.index_[pid - 1];
+        auto& neighbors = spo ? index.o_set : index.s_set;
+        for (uint i = 0; i < neighbors.size(); ++i)
+            ranks[neighbors[i]] = i;
+        std::vector<uint>().swap(neighbors);
+        auto& edges = pso_->at(pid);
+        for (auto it = edges.rbegin(); it != edges.rend(); ++it) {
+            const auto [s, o] = *it;
+            rows.edges[--rows.offsets[row(s, o)]] = {pid, ranks[spo ? o : s]};
         }
+        if (!spo)
+            std::vector<std::pair<uint, uint>>().swap(edges);
     }
-    std::vector<uint>().swap(p_offset);
+    ranks.reset();
+    tbb::task_arena(12).execute([&] {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, entities, 4096), [&](auto range) {
+            for (size_t i = range.begin(); i != range.end(); ++i) {
+                auto edges = rows[i];
+                if (!std::is_sorted(edges.begin(), edges.end()))
+                    std::sort(edges.begin(), edges.end());
+            }
+        });
+    });
+    return rows;
 }
 
 bool IndexBuilder::Build() {
     std::cout << "Indexing ..." << std::endl;
 
     auto beg = std::chrono::high_resolution_clock::now();
-
     DictionaryBuilder dict_builder = DictionaryBuilder(db_dictionary_path_, data_file_);
-    dict_builder.Build();
-    dict_builder.EncodeRDF(*pso_);
-    dict_builder.Close();
-    dict_ = Dictionary(db_dictionary_path_, true);
+    dict_builder.Build(*pso_);
+    dict_ = Dictionary(db_dictionary_path_, false);
     dict_.Close();
     malloc_trim(0);
-
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double, std::milli> diff = end - beg;
     std::cout << "build dictionary takes " << diff.count() << " ms." << std::endl;
@@ -161,50 +145,27 @@ bool IndexBuilder::Build() {
     diff = end - beg;
     std::cout << "build predicate index takes " << diff.count() << " ms." << std::endl;
 
-    beg = std::chrono::high_resolution_clock::now();
-
-    std::vector<uint> subject_cs_id;
-    std::vector<uint> subject_cs_size;
-    std::vector<uint> object_cs_id;
-    std::vector<uint> object_cs_size;
-    std::thread s_t(std::bind(&IndexBuilder::BuildCharacteristicSet, this, std::ref(subject_cs_id),
-                              std::ref(subject_cs_size), Permutation::kSPO));
-    std::thread o_t(std::bind(&IndexBuilder::BuildCharacteristicSet, this, std::ref(object_cs_id),
-                              std::ref(object_cs_size), Permutation::kOPS));
-    s_t.join();
-    o_t.join();
-    malloc_trim(0);
-
-    end = std::chrono::high_resolution_clock::now();
-    diff = end - beg;
-    std::cout << "build characteristic set takes " << diff.count() << " ms." << std::endl;
-
-    beg = std::chrono::high_resolution_clock::now();
-    std::vector<std::vector<std::vector<uint>>> spo_entity_set;
-    BuildEntitySets(predicate_index, subject_cs_size, spo_entity_set, Permutation::kSPO);
-    DAAs spo_daas = DAAs(spo_index_path_);
-    spo_daas.Build(spo_entity_set);
-    std::vector<std::vector<std::vector<uint>>>().swap(spo_entity_set);
-    end = std::chrono::high_resolution_clock::now();
-    diff = end - beg;
-    std::cout << "build spo index takes " << diff.count() << " ms." << std::endl;
-
-    beg = std::chrono::high_resolution_clock::now();
-    std::vector<std::vector<std::vector<uint>>> ops_entity_set;
-    BuildEntitySets(predicate_index, object_cs_size, ops_entity_set, Permutation::kOPS);
-    DAAs ops_daas = DAAs(ops_index_path_);
-    ops_daas.Build(ops_entity_set);
-    std::vector<std::vector<std::vector<uint>>>().swap(ops_entity_set);
-    end = std::chrono::high_resolution_clock::now();
-    diff = end - beg;
-    std::cout << "build ops index takes " << diff.count() << " ms." << std::endl;
+    std::vector<uint> subject_cs_id, object_cs_id;
+    DAAs spo_daas(spo_index_path_), ops_daas(ops_index_path_);
+    auto build = [&](Permutation permutation, std::vector<uint>& ids, DAAs& daas) {
+        auto start = std::chrono::high_resolution_clock::now();
+        auto rows = BuildEntitySets(predicate_index, permutation);
+        BuildCharacteristicSet(rows, ids, permutation);
+        daas.Build(rows);
+        auto done = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::milli> elapsed = done - start;
+        std::cout << "build " << (permutation == Permutation::kSPO ? "SPO" : "OPS") << " index takes "
+                  << elapsed.count() << " ms." << std::endl;
+    };
+    build(Permutation::kSPO, subject_cs_id, spo_daas);
+    build(Permutation::kOPS, object_cs_id, ops_daas);
 
     std::pair<std::vector<uint>&, std::vector<ulong>&> spo_map = {subject_cs_id, spo_daas.daa_offsets()};
     std::pair<std::vector<uint>&, std::vector<ulong>&> ops_map = {object_cs_id, ops_daas.daa_offsets()};
 
     beg = std::chrono::high_resolution_clock::now();
     CsDaaMap cs_daa_map = CsDaaMap(db_index_path_);
-    cs_daa_map.Build(spo_map, ops_map);
+    cs_daa_map.Build(spo_map, ops_map, {spo_daas.offset_width(), ops_daas.offset_width()});
     end = std::chrono::high_resolution_clock::now();
     diff = end - beg;
     std::cout << "build cs daa map takes " << diff.count() << " ms." << std::endl;

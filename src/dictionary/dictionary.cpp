@@ -2,7 +2,7 @@
 #include "utils/vbyte.hpp"
 
 bool Dictionary::LoadPredicate(std::vector<std::string>& id2predicate, hash_map<std::string, uint>& predicate2id) {
-    std::ifstream predicate_in(dict_path_ + "/predicates", std::ofstream::out | std::ofstream::binary);
+    std::ifstream predicate_in(dict_path_ + "/predicates", std::ios::binary);
     std::string predicate;
     uint id = 1;
     while (std::getline(predicate_in, predicate)) {
@@ -80,7 +80,7 @@ Dictionary::Dictionary(std::string& dict_path, bool print) : dict_path_(dict_pat
     menagement_data.CloseMap();
 }
 
-long Dictionary::binarySearch(MMap<std::size_t> arr, long length, std::size_t target) {
+long Dictionary::binarySearch(MMap<std::size_t>& arr, long length, std::size_t target) {
     long left = 0;
     long right = length - 1;
 

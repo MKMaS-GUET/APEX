@@ -1,4 +1,3 @@
-import logging
 import time
 import torch
 import torch.nn as nn
@@ -7,9 +6,6 @@ import random
 import numpy as np
 
 from torch_geometric.nn import GCNConv
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
 
 def set_seed(seed=42):
@@ -24,7 +20,7 @@ def set_seed(seed=42):
 
 
 def normalize(x):
-    if len(x) == 1:
+    if len(x) <= 1:
         return torch.zeros_like(x)
     std = torch.std(x)
     mean = torch.mean(x)
@@ -146,8 +142,10 @@ class GraphActorCritic(nn.Module):
         if timings is not None:
             self._sync_if_cuda()
             edge_mlp_start = time.perf_counter()
-        id_embed = self.edge_id_embed(edge_features_tensor[:, 0])
-        pos_embed = self.edge_pos_embed(edge_features_tensor[:, 1])
+        edge_ids = edge_features_tensor[:, 0].clamp(0, self.max_id)
+        edge_pos = edge_features_tensor[:, 1].clamp(0, 2)
+        id_embed = self.edge_id_embed(edge_ids)
+        pos_embed = self.edge_pos_embed(edge_pos)
         edge_feat = torch.cat([id_embed, pos_embed], dim=1)
         edge_weight = self.edge_weight_mlp(edge_feat).squeeze(-1)  # [num_edges]
         if timings is not None and edge_mlp_start is not None:

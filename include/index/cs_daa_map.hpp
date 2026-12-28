@@ -120,7 +120,8 @@ class CsDaaMap {
      * @param ops_map Pair of vectors representing the OPS mapping.
      */
     void Build(std::pair<std::vector<uint>&, std::vector<ulong>&> spo_map,
-               std::pair<std::vector<uint>&, std::vector<ulong>&> ops_map);
+               std::pair<std::vector<uint>&, std::vector<ulong>&> ops_map,
+               std::pair<uint, uint> offset_widths);
 
     /**
      * @brief Retrieves the characteristic set ID for a given ID and permutation.

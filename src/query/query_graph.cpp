@@ -27,163 +27,55 @@ void QueryGraph::AddEdge(std::pair<std::string, uint> src,
 }
 
 void QueryGraph::Init() {
-    std::vector<std::pair<std::string, uint>> var_degree_pairs;
-    // bool degree_less_3 = true;
-    for (auto& [v, id] : vertexes_) {
-        uint degree = vertex_degree_[id];
-        // if (degree > 2)
-        // degree_less_3 = false;
-        var_degree_pairs.emplace_back(v, degree);
-    }
-
-    std::sort(var_degree_pairs.begin(), var_degree_pairs.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
-
-    bool has_next = false;
-    uint last_degree = var_degree_pairs.back().second;
-    for (const auto& [var, degree] : var_degree_pairs) {
-        if (degree != last_degree) {
-            vertex_status_[vertexes_[var]] = 1;
-            has_next = true;
+    neighbors_.resize(vertexes_.size());
+    for (const auto& [src, edges] : adjacency_list_) {
+        for (const auto& edge : edges) {
+            neighbors_[src].push_back(edge.dst);
+            neighbors_[edge.dst].push_back(src);
         }
     }
-    if (!has_next) {
-        for (const auto& [var, degree] : var_degree_pairs)
-            vertex_status_[vertexes_[var]] = 1;
+    // Section V-A. If no vertex has degree > 1, the selector can choose
+    // any unvisited vertex.
+    bool any = false;
+    for (auto& [id, state] : vertex_status_) {
+        state = vertex_degree_[id] > 1;
+        any |= state != 0;
     }
-
-    // if (degree_less_3 == false) {
-    //     std::sort(var_degree_pairs.begin(), var_degree_pairs.end(),
-    //               [](const auto& a, const auto& b) { return a.second > b.second; });
-
-    //     bool has_next = false;
-    //     uint last_degree = var_degree_pairs.back().second;
-    //     for (const auto& [var, degree] : var_degree_pairs) {
-    //         if (degree != last_degree) {
-    //             vertex_status_[vertexes_[var]] = 1;
-    //             has_next = true;
-    //         }
-    //     }
-    //     if (!has_next) {
-    //         for (const auto& [var, degree] : var_degree_pairs)
-    //             vertex_status_[vertexes_[var]] = 1;
-    //     }
-    // } else {
-    //     for (const auto& [var, degree] : var_degree_pairs)
-    //         vertex_status_[vertexes_[var]] = 1;
-    // }
-
-    // print adjacency_list_
-    // if (!adjacency_list_.empty()) {
-    //     // 构造 id 到变量名的映射便于可读输出
-    //     std::vector<std::string> id2var(vertexes_.size());
-    //     for (const auto& [var, vid] : vertexes_)
-    //         if (vid < id2var.size())
-    //             id2var[vid] = var;
-
-    //     std::cout << "QueryGraph Adjacency List:" << std::endl;
-    //     // 为了稳定输出，对顶点 id 排序
-    //     std::vector<uint> ids;
-    //     ids.reserve(adjacency_list_.size());
-    //     for (const auto& kv : adjacency_list_)
-    //         ids.push_back(kv.first);
-    //     std::sort(ids.begin(), ids.end());
-
-    //     for (uint v_id : ids) {
-    //         const auto& nbrs = adjacency_list_.at(v_id);
-    //         std::cout << "  [" << v_id << "]";
-    //         if (v_id < id2var.size())
-    //             std::cout << " (" << id2var[v_id] << ")";
-    //         std::cout << " ->";
-    //         if (nbrs.empty()) {
-    //             std::cout << " {}";
-    //         } else {
-    //             for (const auto& e : nbrs) {
-    //                 // 输出格式: (edge_id,pos_enum_value,dst_id:dst_var)
-    //                 std::cout << " (" << e.id << "," << static_cast<uint>(e.pos) << "," << e.dst;
-    //                 if (e.dst < id2var.size())
-    //                     std::cout << ":" << id2var[e.dst];
-    //                 std::cout << ")";
-    //             }
-    //         }
-    //         std::cout << std::endl;
-    //     }
-    // }
-
-    // uint topk = 1;
-    // uint k = 0;
-    // uint pre_degree = 0;
-    // for (size_t i = 0; i < var_degree_pairs.size(); ++i) {
-    //     std::string candidate = var_degree_pairs[i].first;
-    //     uint degree = var_degree_pairs[i].second;
-
-    //     if (degree != pre_degree) {
-    //         k++;
-    //         pre_degree = degree;
-    //     }
-
-    //     if (k <= topk)
-    //         vertex_status_[vertexes_[candidate]] = 1;
-    //     else
-    //         break;
-    // }
-
+    if (!any)
+        for (auto& [id, state] : vertex_status_)
+            state = 1;
     is_first_variable_ = true;
 }
 
 void QueryGraph::Reset() {
+    if (is_first_variable_)
+        return;
     est_size_ = init_status.est_size;
     est_size_updated_ = init_status.est_size_updated;
     vertex_status_ = init_status.vertex_status;
 }
 
-void QueryGraph::UpdateQueryGraph(std::string variable, uint cur_est_size) {
-    uint vertex_id = vertexes_[variable];
+void QueryGraph::UpdateQueryGraph(std::string variable, uint64_t cur_est_size) {
+    auto it = vertexes_.find(variable);
+    if (it == vertexes_.end())
+        return;
+    uint vertex_id = it->second;
 
     est_size_[vertex_id] = cur_est_size;
-    for (const auto& [v_id, nbrs] : adjacency_list_) {
-        if (v_id == vertex_id) {
-            // 更新当前顶点的邻居
-            for (const auto& nbr : nbrs) {
-                if (vertex_status_[nbr.dst] != -1) {
-                    if (est_size_updated_[nbr.dst] == 0 || cur_est_size < est_size_[nbr.dst]) {
-                        est_size_[nbr.dst] = cur_est_size;
-                        est_size_updated_[nbr.dst] = 1;
-                    }
-                }
-            }
-        } else {
-            // 检查其他顶点是否指向当前顶点
-            for (const auto& edge : nbrs) {
-                if (edge.dst == vertex_id && vertex_status_[v_id] != -1) {
-                    if (est_size_updated_[v_id] == 0 || cur_est_size < est_size_[v_id]) {
-                        est_size_[v_id] = cur_est_size;
-                        est_size_updated_[v_id] = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    // 标记当前顶点为已处理
+    // Once a vertex touches the processed prefix it remains selectable
+    // until visited. Only the new vertex's neighbors need refreshing.
+    if (is_first_variable_)
+        for (auto& [id, state] : vertex_status_)
+            state = 0;
     vertex_status_[vertex_id] = -1;
-
-    for (uint i = 0; i < vertex_status_.size(); i++) {
-        if (vertex_status_[i] == 1)
-            vertex_status_[i] = 0;
-    }
-
-    for (auto& [vertex, v_id] : vertexes_) {
-        if (vertex_status_[v_id] == -1) {
-            for (auto& nbr : adjacency_list_[v_id]) {
-                if (vertex_status_[nbr.dst] != -1)
-                    vertex_status_[nbr.dst] = 1;
-            }
-            for (auto& [id, nbrs] : adjacency_list_) {
-                for (auto& edge : nbrs) {
-                    if (edge.dst == v_id && vertex_status_[id] != -1)
-                        vertex_status_[id] = 1;
-                }
+    if (vertex_id < neighbors_.size()) {
+        for (uint neighbor : neighbors_[vertex_id]) {
+            if (vertex_status_[neighbor] == -1)
+                continue;
+            vertex_status_[neighbor] = 1;
+            if (!est_size_updated_[neighbor] || cur_est_size < est_size_[neighbor]) {
+                est_size_[neighbor] = cur_est_size;
+                est_size_updated_[neighbor] = 1;
             }
         }
     }
@@ -196,8 +88,11 @@ void QueryGraph::UpdateQueryGraph(std::string variable, uint cur_est_size) {
     }
 }
 
-uint QueryGraph::est_size(std::string var) {
-    return est_size_[vertexes_[var]];
+uint64_t QueryGraph::est_size(std::string var) {
+    auto it = vertexes_.find(var);
+    if (it == vertexes_.end())
+        return 0;
+    return est_size_[it->second];
 }
 
 std::string QueryGraph::ToString() {
@@ -261,7 +156,7 @@ std::string QueryGraph::ToString() {
     for (size_t i = 0; i < sorted_vertices.size(); ++i) {
         uint vertex_id = sorted_vertices[i].first;
         auto size_it = vertex_degree_.find(vertex_id);
-        uint size = (size_it != vertex_degree_.end()) ? size_it->second : UINT_MAX;
+        uint64_t size = (size_it != vertex_degree_.end()) ? size_it->second : UINT_MAX;
         json << "    " << size;
         if (i < sorted_vertices.size() - 1)
             json << ",";
@@ -274,7 +169,7 @@ std::string QueryGraph::ToString() {
     for (size_t i = 0; i < sorted_vertices.size(); ++i) {
         uint vertex_id = sorted_vertices[i].first;
         auto size_it = est_size_.find(vertex_id);
-        uint size = (size_it != est_size_.end()) ? size_it->second : UINT_MAX;
+        uint64_t size = (size_it != est_size_.end()) ? size_it->second : UINT_MAX;
         json << "    " << size;
         if (i < sorted_vertices.size() - 1)
             json << ",";

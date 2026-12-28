@@ -17,8 +17,6 @@ class QueryExecutor {
     std::shared_ptr<IndexRetriever> index_;
 
     std::vector<std::vector<SPARQLParser::TriplePattern>> sub_queries_;
-    std::vector<std::vector<std::string>> sub_query_vars_;
-    phmap::flat_hash_map<std::string, int> var_to_component_;
 
     SPARQLParser parser_;
     std::vector<SubQueryExecutor*> executors_;
@@ -42,13 +40,18 @@ class QueryExecutor {
 
     ~QueryExecutor();
 
-    void Query();
+    void Query(RedundancyMode mode = RedundancyMode::SourceAndBloom, TraversalStats* stats = nullptr);
+
+    // The benchmark validates full bindings before projection or Cartesian products.
+    SubQueryExecutor* SingleComponent() const {
+        return sub_queries_.size() == 1 && executors_.size() == 1 ? executors_.front() : nullptr;
+    }
 
     void Train(UDSService& service);
 
     void Test(UDSService& service);
 
-    uint PrintResult(bool print);
+    uint64_t PrintResult(bool print);
 
     ResultStreamStats StreamResultRows(
         const std::function<void(const std::vector<std::string>&)>& on_row,

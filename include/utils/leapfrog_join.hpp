@@ -1,7 +1,6 @@
-#include <span>
-#include <vector>
+#pragma once
+
 #include "utils/join_list.hpp"
 
-std::vector<uint>* LeapfrogJoin(JoinList& lists);
-
-std::vector<uint>* ParallelLeapfrogJoin(std::vector<std::span<uint>> lists, uint max_threads);
+void LeapfrogJoin(JoinList& lists, std::vector<uint>& output);
+std::vector<uint> ParallelLeapfrogJoin(const std::vector<std::span<uint>>& lists, uint max_threads);

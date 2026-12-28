@@ -2,6 +2,7 @@
 
 #include "index/characteristic_set.hpp"
 #include "utils/vbyte.hpp"
+#include "streamvbyte.h"
 
 CharacteristicSet::Trie::Trie() {
     cnt = 0;
@@ -15,16 +16,20 @@ CharacteristicSet::Trie::~Trie() {
 
 uint CharacteristicSet::Trie::Insert(std::vector<uint>& set) {
     uint node_id = 0;
-    uint next_id = 0;
-
-    for (auto it = set.begin(); it != set.end(); it++) {
-        uint code = *it - 1;
-        next_id = next[((ulong)node_id << 32) | code];
-        if (!next_id) {
-            next[((ulong)node_id << 32) | code] = ++cnt;
-            next_id = cnt;
+    bool new_path = false;
+    for (uint predicate : set) {
+        const ulong edge = (ulong(node_id) << 32) | (predicate - 1);
+        if (new_path) {
+            // A newly assigned node has no children and the highest ID.
+            next.emplace_hint(next.end(), edge, ++cnt);
+            node_id = cnt;
+        } else {
+            auto [it, inserted] = next.try_emplace(edge, cnt + 1);
+            if (inserted)
+                ++cnt;
+            new_path = inserted;
+            node_id = it->second;
         }
-        node_id = next_id;
     }
     auto it = exist.insert({node_id, set_cnt});
     if (it.second)
@@ -72,7 +77,7 @@ CharacteristicSet::CharacteristicSet() {}
 
 CharacteristicSet::CharacteristicSet(uint cnt) {
     offset_size_ = std::vector<std::pair<uint, uint>>(cnt);
-    sets_ = std::vector<std::span<uint>>(cnt);
+    sets_ = std::make_unique<Slot[]>(cnt);
     base_ = (cnt * 2 + 1) * 4;
 }
 
@@ -84,7 +89,7 @@ void CharacteristicSet::Load() {
     uint count = c_sets[0];
     base_ = (count * 2 + 1) * 4;
     offset_size_ = std::vector<std::pair<uint, uint>>(count);
-    sets_ = std::vector<std::span<uint>>(count);
+    sets_ = std::make_unique<Slot[]>(count);
     mmap_ = MMap<uint8_t>(file_path_);
     for (uint set_id = 1; set_id <= count; set_id++)
         offset_size_[set_id - 1] = {c_sets[2 * set_id - 1], c_sets[2 * set_id]};
@@ -126,19 +131,21 @@ void CharacteristicSet::Build(std::vector<std::pair<uint8_t*, uint>>& compressed
 
 std::span<uint>& CharacteristicSet::operator[](uint c_id) {
     c_id -= 1;
-    if (sets_[c_id].size() == 0) {
+    auto& slot = sets_[c_id];
+    std::call_once(slot.once, [&] {
         uint offset = (c_id == 0) ? 0 : offset_size_[c_id - 1].first;
         uint buffer_size = offset_size_[c_id].first - offset;
         uint original_size = offset_size_[c_id].second;
 
-        uint8_t* compressed_buffer = new uint8_t[buffer_size];
+        uint8_t* compressed_buffer = new uint8_t[size_t(buffer_size) + STREAMVBYTE_PADDING]();
         for (uint i = 0; i < buffer_size; i++)
             compressed_buffer[i] = mmap_[base_ + offset + i];
 
         uint32_t* original_data = Decompress(compressed_buffer, original_size);
         for (uint i = 1; i < original_size; i++)
             original_data[i] += original_data[i - 1];
-        sets_[c_id] = std::span<uint>(original_data, original_size);
-    }
-    return sets_[c_id];
+        slot.data.reset(original_data);
+        slot.view = std::span<uint>(original_data, original_size);
+    });
+    return slot.view;
 }

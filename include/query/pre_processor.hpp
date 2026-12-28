@@ -18,14 +18,14 @@ class PreProcessor {
 
     bool use_order_generator_;
 
-    std::chrono::duration<double, std::milli> process_cost_;
+    std::chrono::duration<double, std::milli> process_cost_{};
 
    public:
     PreProcessor() = default;
 
     PreProcessor(std::shared_ptr<IndexRetriever> index,
                  const std::vector<SPARQLParser::TriplePattern>& triple_partterns,
-                 bool use_order_generator);
+                 bool use_order_generator, uint max_threads = 1, uint64_t component_limit = UINT64_MAX);
 
     std::vector<std::pair<uint, Position>> MappingVariable(const std::vector<std::string>& variables);
 
@@ -35,13 +35,13 @@ class PreProcessor {
 
     uint VariableCount();
 
-    void UpdateQueryGraph(std::string variable, uint cur_est_size);
+    void UpdateQueryGraph(std::string variable, uint64_t cur_est_size);
 
     void ResetQueryGraph();
 
     std::string query_graph();
 
-    uint est_size(std::string var);
+    uint64_t est_size(std::string var);
 
     bool use_order_generator();
 

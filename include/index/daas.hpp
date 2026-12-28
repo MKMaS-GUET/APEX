@@ -11,17 +11,16 @@
 
 class DAAs {
    public:
-    struct Structure {
-        uint data_cnt;
-        uint* levels;
-        char* level_end;
-        char* array_end;
+    // Temporary rows for one permutation. Each edge stores its predicate
+    // and position in the corresponding sorted predicate index.
+    struct Rows {
+        using Edge = std::pair<uint, uint>;
+        std::vector<uint> offsets;
+        std::vector<Edge> edges;
 
-        void create(std::vector<std::vector<uint>>& arrays);
-
-       public:
-        Structure(std::vector<std::vector<uint>>& arrays);
-        ~Structure();
+        std::span<Edge> operator[](size_t row) {
+            return std::span(edges).subspan(offsets[row], offsets[row + 1] - offsets[row]);
+        }
     };
 
    private:
@@ -32,6 +31,7 @@ class DAAs {
     std::vector<ulong> daa_offsets_;
 
     uint daa_levels_width_;
+    uint offset_width_ = 0;
     MMap<uint> daa_levels_;
     MMap<char> daa_level_end_;
     MMap<char> daa_array_end_;
@@ -40,16 +40,12 @@ class DAAs {
     char* daa_level_end_in_memory_;
     char* daa_array_end_in_memory_;
 
-    void Preprocess(std::vector<std::vector<std::vector<uint>>>& entity_set);
-
-    void BuildDAAs(std::vector<std::vector<std::vector<uint>>>& entity_set);
-
    public:
     DAAs();
     DAAs(std::string file_path);
     DAAs(std::string file_path, uint daa_levels_width, bool in_memory);
 
-    void Build(std::vector<std::vector<std::vector<uint>>>& entity_set);
+    void Build(Rows& rows);
 
     std::vector<ulong>& daa_offsets();
 
@@ -57,11 +53,15 @@ class DAAs {
 
     uint AccessLevels(ulong offset);
 
-    std::vector<uint>* AccessDAA(uint daa_offset, uint daa_size, std::span<uint>& offset2id, uint index);
+    void AccessDAA(uint daa_offset, uint daa_size, std::span<uint> offset2id, uint index,
+                   std::vector<uint>& result, uint threads = 1, size_t max_values = SIZE_MAX);
+
+    bool ContainsRank(uint daa_offset, uint daa_size, uint index, uint target);
 
     std::vector<uint>* AccessDAAAllArrays(uint daa_offset, uint daa_size, std::vector<std::span<uint>>& offset2id);
 
     uint daa_levels_width();
+    uint offset_width() const { return offset_width_; }
 
     void Close();
 };

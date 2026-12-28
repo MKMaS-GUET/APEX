@@ -21,6 +21,7 @@ Variable::Variable(std::string variable, Position position, std::vector<uint>* p
       is_none(false),
       is_single(true),
       var_id(-1) {
+    owned_pre_retrieve_.reset(pre_retrieve);
     this->pre_retrieve = std::span<uint>(*pre_retrieve);
 }
 
@@ -41,36 +42,41 @@ Variable::Variable(std::string variable,
       var_id(-1),
       index_(index) {}
 
-std::vector<uint>* Variable::Retrieve(uint key) {
-    auto it = cache.find(key);
-    if (it != cache.end())
-        return it->second;
+void Variable::SetDomain(std::unique_ptr<std::vector<uint>> values) {
+    owned_pre_retrieve_ = std::move(values);
+    pre_retrieve = *owned_pre_retrieve_;
+}
 
-    std::vector<uint>* result = nullptr;
-    Position key_pos = connection->position;
-    if (triple_constant_pos == SPARQLParser::Term::kSubject) {
-        // s ?p ?o
-        if (key_pos == SPARQLParser::Term::kPredicate)
-            result = index_->GetBySP(triple_constant_id, key);
-        else if (key_pos == SPARQLParser::Term::kObject)
-            result = index_->GetBySO(triple_constant_id, key);
-    } else if (triple_constant_pos == SPARQLParser::Term::kPredicate) {
-        // ?s p ?o
-        if (key_pos == SPARQLParser::Term::kSubject)
-            result = index_->GetBySP(key, triple_constant_id);
-        else if (key_pos == SPARQLParser::Term::kObject) {
-            result = index_->GetByOP(key, triple_constant_id);
-        }
-    } else if (triple_constant_pos == SPARQLParser::Term::kObject) {
-        // ?s ?p o
-        if (key_pos == SPARQLParser::Term::kSubject)
-            result = index_->GetBySO(key, triple_constant_id);
-        else if (key_pos == SPARQLParser::Term::kPredicate)
-            result = index_->GetByOP(triple_constant_id, key);
-    }
-    if (result != nullptr)
-        cache.insert({key, result});
-    return result;
+void Variable::PrepareCache() {
+    if (!cache_)
+        cache_ = std::make_unique<Cache>();
+}
+
+std::vector<uint>* Variable::Retrieve(uint key) {
+    std::vector<uint>* cached = nullptr;
+    auto load = [&](const auto& entry) { cached = entry.second.get(); };
+    if (cache_->if_contains(key, load))
+        return cached;
+    auto list = std::make_unique<std::vector<uint>>();
+    RetrieveUncached(key, *list);
+    if (list->empty())
+        return nullptr;
+    cached = list.get();
+    if (!cache_->try_emplace(key, std::move(list)).second)
+        cache_->if_contains(key, load);
+    return cached;
+}
+
+void Variable::RetrieveUncached(uint key, std::vector<uint>& result) {
+    const auto bound = [&](Position pos) {
+        return triple_constant_pos == pos ? triple_constant_id : key;
+    };
+    if (position == Term::kSubject)
+        index_->GetByOP(bound(Term::kObject), bound(Term::kPredicate), result);
+    else if (position == Term::kObject)
+        index_->GetBySP(bound(Term::kSubject), bound(Term::kPredicate), result);
+    else
+        index_->GetBySO(bound(Term::kSubject), bound(Term::kObject), result);
 }
 
 std::span<uint> Variable::PreRetrieve() {
@@ -79,8 +85,9 @@ std::span<uint> Variable::PreRetrieve() {
             if (triple_constant_pos == SPARQLParser::Term::kPredicate)
                 pre_retrieve = index_->GetPreSSet(triple_constant_id);
             if (triple_constant_pos == SPARQLParser::Term::kObject) {
-                auto vec_ptr = index_->GetByO(triple_constant_id);
-                pre_retrieve = std::span<uint>(vec_ptr->data(), vec_ptr->size());
+                owned_pre_retrieve_.reset(index_->GetByO(triple_constant_id));
+                if (owned_pre_retrieve_)
+                    pre_retrieve = *owned_pre_retrieve_;
             }
         }
         if (position == SPARQLParser::Term::kPredicate) {
@@ -93,19 +100,12 @@ std::span<uint> Variable::PreRetrieve() {
             if (triple_constant_pos == SPARQLParser::Term::kPredicate)
                 pre_retrieve = index_->GetPreOSet(triple_constant_id);
             if (triple_constant_pos == SPARQLParser::Term::kSubject) {
-                auto vec_ptr = index_->GetByS(triple_constant_id);
-                pre_retrieve = std::span<uint>(vec_ptr->data(), vec_ptr->size());
+                owned_pre_retrieve_.reset(index_->GetByS(triple_constant_id));
+                if (owned_pre_retrieve_)
+                    pre_retrieve = *owned_pre_retrieve_;
             }
         }
     }
 
     return pre_retrieve;
-}
-
-Variable::~Variable() {
-    if (cache.size()) {
-        for (auto& [_, v] : cache)
-            delete v;
-        cache.clear();
-    }
 }

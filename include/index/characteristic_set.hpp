@@ -4,6 +4,8 @@
 #include <parallel_hashmap/btree.h>
 #include <parallel_hashmap/phmap.h>
 #include <span>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "utils/mmap.hpp"
@@ -34,7 +36,12 @@ class CharacteristicSet {
     uint base_;
     MMap<uint8_t> mmap_;
     std::vector<std::pair<uint, uint>> offset_size_;
-    std::vector<std::span<uint>> sets_;
+    struct Slot {
+        std::once_flag once;
+        std::unique_ptr<uint[]> data;
+        std::span<uint> view;
+    };
+    std::unique_ptr<Slot[]> sets_;
 
    public:
     CharacteristicSet();

@@ -2,7 +2,7 @@
 
 ResultMapIterator::ResultMapIterator(std::vector<ResultMap*> result_map,
                                      std::vector<std::vector<std::pair<uint, uint>>>& result_relation,
-                                     std::pair<uint, uint> first_variable_range) {
+                                     std::pair<size_t, size_t> first_variable_range) {
     result_relation_ = result_relation;
     result_map_ = result_map;
 
@@ -18,25 +18,22 @@ ResultMapIterator::ResultMapIterator(std::vector<ResultMap*> result_map,
     }
 
     first_variable_range_ = first_variable_range;
-    uint first_map_size = result_map.front()->begin()->second->size();
+    size_t first_map_size = result_map.front()->Root().size();
     if (first_variable_range.second > first_map_size)
         first_variable_range_.second = first_map_size;
 
     result_map_keys_ = std::vector<std::vector<uint>>(result_map_.size());
     for (size_t i = 0; i < result_map_.size(); i++)
-        result_map_keys_[i].resize(result_map_[i]->begin()->first.size(), 0);
+        result_map_keys_[i].resize(result_map_[i]->KeyWidth(), 0);
 
     current_result_ = std::vector<uint>(result_map_.size(), 0);
 
-    candidate_value_ = std::vector<std::vector<uint>*>();
-    for (uint i = 0; i < result_map_.size(); i++)
-        candidate_value_.push_back(new std::vector<uint>());
-
-    candidate_idx_ = std::vector<uint>(result_map_.size(), 0);
+    candidate_value_.resize(result_map_.size());
+    candidate_idx_ = std::vector<size_t>(result_map_.size(), 0);
     candidate_idx_[0] = first_variable_range.first;
 }
 
-void ResultMapIterator::Start(ChunkedVector* results, std::atomic<uint>* count, uint limit) {
+void ResultMapIterator::Start(ChunkedVector* results, std::atomic<uint64_t>* count, uint64_t limit) {
     if (zero_result_)
         return;
 
@@ -53,7 +50,7 @@ void ResultMapIterator::Start(ChunkedVector* results, std::atomic<uint>* count, 
     };
 
     auto reached_limit = [&](uint pending) -> bool {
-        if (limit == __UINT32_MAX__)
+        if (limit == UINT64_MAX)
             return false;
         return count->load(std::memory_order_relaxed) + pending >= limit;
     };
@@ -88,7 +85,7 @@ void ResultMapIterator::Start(ChunkedVector* results, std::atomic<uint>* count, 
 }
 
 void ResultMapIterator::Up() {
-    candidate_value_[variable_id_] = &empty;
+    candidate_value_[variable_id_] = {};
     candidate_idx_[variable_id_] = 0;
 
     --variable_id_;
@@ -97,7 +94,7 @@ void ResultMapIterator::Up() {
 void ResultMapIterator::Down() {
     ++variable_id_;
 
-    if (candidate_value_[variable_id_]->empty()) {
+    if (candidate_value_[variable_id_].empty()) {
         GenCandidateValue();
         if (at_end_)
             return;
@@ -116,34 +113,31 @@ void ResultMapIterator::Next() {
 }
 
 void ResultMapIterator::GenCandidateValue() {
-    auto it = result_map_[variable_id_]->find(result_map_keys_[variable_id_]);
-    if (it != result_map_[variable_id_]->end()) {
-        if (it->second->empty())
-            at_end_ = true;
-        else
-            candidate_value_[variable_id_] = it->second;
-    } else {
+    const auto values = result_map_[variable_id_]->Lookup(result_map_keys_[variable_id_],
+                                                          variable_id_ ? candidate_idx_[0] - 1 : SIZE_MAX);
+    if (!values.empty())
+        candidate_value_[variable_id_] = values;
+    else
         at_end_ = true;
-    }
 }
 
 bool ResultMapIterator::UpdateCurrentResult() {
     size_t idx = candidate_idx_[variable_id_];
 
-    uint end = (variable_id_ == 0) ? first_variable_range_.second : candidate_value_[variable_id_]->size();
+    size_t end = (variable_id_ == 0) ? first_variable_range_.second : candidate_value_[variable_id_].size();
 
-    if (idx < end) {
-        uint value = candidate_value_[variable_id_]->at(idx);
-        candidate_idx_[variable_id_]++;
+    while (idx < end) {
+        uint value = candidate_value_[variable_id_][idx++];
+        if (!result_map_[variable_id_]->Valid(value))
+            continue;
+        candidate_idx_[variable_id_] = idx;
         current_result_[variable_id_] = value;
 
         for (auto& child_pos : result_relation_[variable_id_]) {
             result_map_keys_[child_pos.first][child_pos.second] = value;
         }
         return true;
-    } else {
-        at_end_ = true;
     }
-
+    at_end_ = true;
     return false;
 }

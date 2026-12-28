@@ -15,11 +15,9 @@ void NewPredicateIndex::Index::Build(std::vector<std::pair<uint, uint>>& so_pair
     }
     std::sort(s_set.begin(), s_set.end());
     s_set.erase(std::unique(s_set.begin(), s_set.end()), s_set.end());
-    std::cout << s_set.size() << " " << s_set.back() << std::endl;
 
     std::sort(o_set.begin(), o_set.end());
     o_set.erase(std::unique(o_set.begin(), o_set.end()), o_set.end());
-    std::cout << o_set.size() << " " << o_set.back() << std::endl;
 
     uint id = 0;
     min_subject = s_set.front();
@@ -141,8 +139,6 @@ void NewPredicateIndex::SubBuildPredicateIndex(std::deque<uint>* task_queue,
 }
 
 void NewPredicateIndex::Store() {
-    auto beg = std::chrono::high_resolution_clock::now();
-
     ulong predicate_index_arrays_file_size = 0;
     uint set_byte_cnt;
     for (uint pid = 1; pid <= max_predicate_id_; pid++) {
@@ -214,16 +210,10 @@ void NewPredicateIndex::Store() {
 
     predicate_index.CloseMap();
     predicate_index_arrays.CloseMap();
-
-    auto end = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double, std::milli> diff = end - beg;
-    std::cout << "store predicate index takes " << diff.count() << " ms.               " << std::endl;
 }
 
 std::span<uint>& NewPredicateIndex::GetSSet(uint pid) {
     if (ps_sets_[pid - 1].size() == 0) {
-        auto beg = std::chrono::high_resolution_clock::now();
-
         uint s_set_offset = predicate_index_[(pid - 1) * 6];
         uint min_subject = predicate_index_[(pid - 1) * 6 + 1];
         uint o_set_offset = predicate_index_[(pid - 1) * 6 + 3];
@@ -242,10 +232,6 @@ std::span<uint>& NewPredicateIndex::GetSSet(uint pid) {
                 }
             }
         }
-        auto end = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double, std::milli> diff = end - beg;
-        std::cout << pid << " " << diff.count() << " ms." << std::endl;
-
         // 创建实际值的数组
         uint* set = new uint[actual_values.size()];
         for (size_t i = 0; i < actual_values.size(); i++)
@@ -258,8 +244,6 @@ std::span<uint>& NewPredicateIndex::GetSSet(uint pid) {
 
 std::span<uint>& NewPredicateIndex::GetOSet(uint pid) {
     if (po_sets_[pid - 1].size() == 0) {
-        auto beg = std::chrono::high_resolution_clock::now();
-
         uint o_set_offset = predicate_index_[(pid - 1) * 6 + 3];
         uint min_object = predicate_index_[(pid - 1) * 6 + 4];
         uint byte_cnt;
@@ -282,10 +266,6 @@ std::span<uint>& NewPredicateIndex::GetOSet(uint pid) {
                 }
             }
         }
-
-        auto end = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double, std::milli> diff = end - beg;
-        std::cout << pid << " " << diff.count() << " ms." << std::endl;
 
         // 创建实际值的数组
         uint* set = new uint[actual_values.size()];

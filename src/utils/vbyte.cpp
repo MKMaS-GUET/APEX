@@ -7,9 +7,6 @@
 #include "streamvbyte.h"
 
 std::pair<uint8_t*, uint> Compress(uint* data, uint size) {
-    if (size > UINT_MAX)
-        std::cout << "error size: " << size << std::endl;
-
     uint max_compressed_length = streamvbyte_max_compressedbytes(size);
     uint8_t* compressed_buffer = new uint8_t[max_compressed_length];
 
@@ -46,7 +43,7 @@ std::pair<uint*, uint> LoadAndDecompress(std::string filename) {
     std::ifstream infile(filename, std::ios::binary);
     infile.read(reinterpret_cast<char*>(&total_length), sizeof(total_length));
     infile.read(reinterpret_cast<char*>(&compressed_length), sizeof(compressed_length));
-    compressed_buffer = new uint8_t[compressed_length];
+    compressed_buffer = new uint8_t[size_t(compressed_length) + STREAMVBYTE_PADDING]();
     infile.read(reinterpret_cast<char*>(compressed_buffer), compressed_length);
     infile.close();
 

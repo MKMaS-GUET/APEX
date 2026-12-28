@@ -28,12 +28,11 @@ void UDSService::sendMessage(const std::string& message) {
 }
 
 std::string UDSService::receiveMessage() {
-    char buffer[512];
-    memset(buffer, 0, sizeof(buffer));
-    ssize_t recv_len = recvfrom(sock_, buffer, sizeof(buffer) - 1, 0, nullptr, nullptr);
+    std::string buffer(65536, '\0');
+    ssize_t recv_len = recvfrom(sock_, buffer.data(), buffer.size(), 0, nullptr, nullptr);
     if (recv_len < 0)
         throw std::runtime_error("Receive failed.");
 
-    buffer[recv_len] = '\0';
+    buffer.resize(static_cast<size_t>(recv_len));
     return buffer;
 }

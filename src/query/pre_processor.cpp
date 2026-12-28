@@ -4,17 +4,22 @@ using TripplePattern = std::vector<std::array<SPARQLParser::Term, 3>>;
 
 PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
                            const std::vector<SPARQLParser::TriplePattern>& triple_partterns,
-                           bool use_order_generator) {
+                           bool use_order_generator, uint max_threads, uint64_t component_limit) {
     auto begin = std::chrono::high_resolution_clock::now();
 
-    zero_result_ = false;
+    zero_result_ = component_limit == 0;
+    if (zero_result_)
+        return;
+    // Only a standalone unary pattern has no remaining join to eliminate
+    // early candidates. DISTINCT callers supply an unlimited component bound.
+    const size_t prefix = triple_partterns.size() == 1
+        ? std::min<uint64_t>(component_limit, SIZE_MAX) : SIZE_MAX;
 
-    use_order_generator_ = use_order_generator;
+    // Dynamic greedy selection also reads the query graph.
     use_order_generator_ = true;
 
     TripplePattern one_variable_tp;
     TripplePattern two_variable_tp;
-    TripplePattern three_variable_tp;
 
     for (const auto& triple_parttern : triple_partterns) {
         auto& s = triple_parttern.subject;
@@ -30,8 +35,8 @@ PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
             one_variable_tp.push_back({{s, p, o}});
         if (triple_parttern.variable_cnt == 2)
             two_variable_tp.push_back({s, p, o});
-        if (triple_parttern.variable_cnt == 3)
-            three_variable_tp.push_back({s, p, o});
+        if (triple_parttern.variable_cnt == 3 || triple_parttern.variable_cnt == 0)
+            throw std::invalid_argument("APEX requires a unary or binary triple pattern");
     }
 
     for (const auto& tp : one_variable_tp) {
@@ -40,7 +45,7 @@ PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
         if (s.IsVariable()) {
             uint oid = index->Term2ID(o);
             uint pid = index->Term2ID(p);
-            set = index->GetByOP(oid, pid);
+            set = index->GetByOP(oid, pid, max_threads, prefix);
             if (set != nullptr) {
                 if (use_order_generator_)
                     query_graph_.AddVertex({s.value, set->size()});
@@ -65,7 +70,7 @@ PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
         if (o.IsVariable()) {
             uint sid = index->Term2ID(s);
             uint pid = index->Term2ID(p);
-            set = index->GetBySP(sid, pid);
+            set = index->GetBySP(sid, pid, max_threads, prefix);
 
             if (set != nullptr) {
                 if (use_order_generator_)
@@ -86,20 +91,38 @@ PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
 
         if (s.IsVariable() && p.IsVariable()) {
             uint oid = index->Term2ID(o);
-
+            std::unique_ptr<std::vector<uint>> domain(index->GetByO(oid));
+            if (!domain || domain->empty()) {
+                zero_result_ = true;
+                return;
+            }
             if (use_order_generator_)
-                query_graph_.AddEdge({s.value, index->GetByO(oid)->size()}, {p.value, index->GetOPreSet(oid).size()},
+                query_graph_.AddEdge({s.value, domain->size()}, {p.value, index->GetOPreSet(oid).size()},
                                      {0, Position::kObject});
 
             variables_.insert(s.value);
             variables_.insert(p.value);
             Variable& s_var = str2var_[s.value].emplace_back(s.value, s.position, oid, o.position, index);
             Variable& p_var = str2var_[p.value].emplace_back(p.value, p.position, oid, o.position, index);
+            s_var.SetDomain(std::move(domain));
             s_var.connection = &p_var;
             p_var.connection = &s_var;
         }
         if (s.IsVariable() && o.IsVariable()) {
             uint pid = index->Term2ID(p);
+            if (s.value == o.value) {
+                // The diagonal of R_p is a unary constraint. An ID occurring
+                // on both sides of p need not have an edge to itself.
+                auto diagonal = std::make_unique<std::vector<uint>>(index->GetSelfLoops(pid, max_threads));
+                if (diagonal->empty()) {
+                    zero_result_ = true;
+                    return;
+                }
+                query_graph_.AddVertex({s.value, diagonal->size()});
+                variables_.insert(s.value);
+                str2var_[s.value].emplace_back(s.value, s.position, diagonal.release());
+                continue;
+            }
 
             if (use_order_generator_)
                 query_graph_.AddEdge({s.value, index->GetSSetSize(pid)}, {o.value, index->GetOSetSize(pid)},
@@ -114,14 +137,20 @@ PreProcessor::PreProcessor(std::shared_ptr<IndexRetriever> index,
         }
         if (p.IsVariable() && o.IsVariable()) {
             uint sid = index->Term2ID(s);
+            std::unique_ptr<std::vector<uint>> domain(index->GetByS(sid));
+            if (!domain || domain->empty()) {
+                zero_result_ = true;
+                return;
+            }
             if (use_order_generator_)
-                query_graph_.AddEdge({p.value, index->GetSPreSet(sid).size()}, {o.value, index->GetByS(sid)->size()},
+                query_graph_.AddEdge({p.value, index->GetSPreSet(sid).size()}, {o.value, domain->size()},
                                      {0, Position::kSubject});
 
             variables_.insert(p.value);
             variables_.insert(o.value);
             Variable& p_var = str2var_[p.value].emplace_back(p.value, p.position, sid, s.position, index);
             Variable& o_var = str2var_[o.value].emplace_back(o.value, o.position, sid, s.position, index);
+            o_var.SetDomain(std::move(domain));
             p_var.connection = &o_var;
             o_var.connection = &p_var;
         }
@@ -193,7 +222,7 @@ uint PreProcessor::VariableCount() {
     return variables_.size();
 }
 
-void PreProcessor::UpdateQueryGraph(std::string variable, uint cur_est_size) {
+void PreProcessor::UpdateQueryGraph(std::string variable, uint64_t cur_est_size) {
     query_graph_.UpdateQueryGraph(variable, cur_est_size);
 }
 
@@ -201,7 +230,7 @@ std::string PreProcessor::query_graph() {
     return query_graph_.ToString();
 }
 
-uint PreProcessor::est_size(std::string var) {
+uint64_t PreProcessor::est_size(std::string var) {
     return query_graph_.est_size(var);
 }
 

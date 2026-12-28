@@ -58,25 +58,8 @@ class IndexBuilder {
     // p_id -> (s_id, o_id).
     std::shared_ptr<hash_map<uint, std::vector<std::pair<uint, uint>>>> pso_;
 
-    /**
-     * @brief Builds the characteristic set index for the given permutation.
-     * @param c_set_id A vector to store characteristic set IDs.
-     * @param c_set_size A vector to store size for characteristic sets.
-     * @param permutation The RDF triple permutation to build.
-     */
-    void BuildCharacteristicSet(std::vector<uint>& c_set_id, std::vector<uint>& c_set_size, Permutation permutation);
-
-    /**
-     * @brief Builds the entity sets for the given permutation.
-     * @param predicate_index The predicate index to use.
-     * @param c_set_size A vector to store size for characteristic sets.
-     * @param entity_set entity -> predicate_offset -> o/s set.
-     * @param permutation The RDF triple permutation to build.
-     */
-    void BuildEntitySets(PredicateIndex& predicate_index,
-                         std::vector<uint>& c_set_size,
-                         std::vector<std::vector<std::vector<uint>>>& entity_set,
-                         Permutation permutation);
+    void BuildCharacteristicSet(DAAs::Rows& rows, std::vector<uint>& ids, Permutation permutation);
+    DAAs::Rows BuildEntitySets(PredicateIndex& predicate_index, Permutation permutation);
 
    public:
     /**

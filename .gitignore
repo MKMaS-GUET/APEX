@@ -4,3 +4,8 @@ build/
 lib/
 extern/*/
 !extern/*
+data/
+tests/
+benchmarks/
+__pycache__/
+*.pyc

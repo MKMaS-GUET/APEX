@@ -44,11 +44,11 @@ CsDaaMap::CsDaaMap(std::string file_path,
 }
 
 void CsDaaMap::Build(std::pair<std::vector<uint>&, std::vector<ulong>&> spo_map,
-                     std::pair<std::vector<uint>&, std::vector<ulong>&> ops_map) {
+                     std::pair<std::vector<uint>&, std::vector<ulong>&> ops_map,
+                     std::pair<uint, uint> offset_widths) {
     cs_id_width_.first = std::bit_width(*std::max_element(spo_map.first.begin(), spo_map.first.end()));
     cs_id_width_.second = std::bit_width(*std::max_element(ops_map.first.begin(), ops_map.first.end()));
-    daa_offset_width_.first = std::bit_width(*std::max_element(spo_map.second.begin(), spo_map.second.end()));
-    daa_offset_width_.second = std::bit_width(*std::max_element(ops_map.second.begin(), ops_map.second.end()));
+    daa_offset_width_ = offset_widths;
 
     shared_id_size_ = spo_map.first.size();
     not_shared_cs_id_width_ = cs_id_width_.second;
@@ -67,66 +67,19 @@ void CsDaaMap::Build(std::pair<std::vector<uint>&, std::vector<ulong>&> spo_map,
 
     cs_daa_map_ = MMap<uint>(file_path_ + "cs_daa_map", file_size);
 
-    ulong buffer = 0;
-    uint buffer_offset = 31;
-    for (uint id = 1; id <= shared_id_size_; id++) {
-        for (uint i = 0; i < spo_width + ops_width; i++) {
-            bool bit;
-            if (i < spo_width) {
-                if (i < cs_id_width_.first)  // [0, spo_cs_id_width)
-                    bit = spo_map.first[id - 1] & (1ull << (cs_id_width_.first - 1 - i));
-                else  // [spo_cs_id_width, spo_cs_id_width + spo_daa_offset_width)
-                    bit = spo_map.second[id - 1] & (1ull << (daa_offset_width_.first - 1 - (i - cs_id_width_.first)));
-            } else {
-                uint idx = i - (cs_id_width_.first + daa_offset_width_.first);
-                if (idx < cs_id_width_.second)
-                    // [spo_cs_id_width + spo_daa_offset_width,
-                    // spo_cs_id_width + spo_daa_offset_width + ops_cs_id_width)
-                    bit = ops_map.first[id - 1] & (1ull << (cs_id_width_.second - 1 - idx));
-                else
-                    // [spo_cs_id_width + spo_daa_offset_width + ops_cs_id_width,
-                    // spo_cs_id_width + spo_daa_offset_width + ops_cs_id_width + ops_daa_offset_width)
-                    bit =
-                        ops_map.second[id - 1] & (1ull << (daa_offset_width_.second - 1 - (idx - cs_id_width_.second)));
-            }
-
-            if (bit)
-                buffer |= 1ull << buffer_offset;
-
-            if (buffer_offset == 0) {
-                cs_daa_map_.Write(buffer);
-                buffer = 0;
-                buffer_offset = 32;
-            }
-            buffer_offset--;
-        }
+    bitop::WordWriter writer(cs_daa_map_);
+    for (size_t i = 0; i < shared_id_size_; ++i) {
+        writer.Append(spo_map.first[i], cs_id_width_.first);
+        writer.Append(spo_map.second[i], daa_offset_width_.first);
+        writer.Append(ops_map.first[i], cs_id_width_.second);
+        writer.Append(ops_map.second[i], daa_offset_width_.second);
     }
-    std::pair<std::vector<uint>&, std::vector<ulong>&>& larger_map =
-        (spo_map.first.size() > ops_map.first.size()) ? spo_map : ops_map;
-    ulong larger_size = larger_map.first.size();
-    for (uint id = shared_id_size_ + 1; id <= larger_size; id++) {
-        for (uint i = 0; i < not_shared_width; i++) {
-            bool bit;
-            if (i < not_shared_cs_id_width_)  // [0, not_shared_cs_id_width)
-                bit = larger_map.first[id - 1] & (1ull << (not_shared_cs_id_width_ - 1 - i));
-            else  // [not_shared_cs_id_width, not_shared_cs_id_width + not_shared_daa_offset_width)
-                bit = larger_map.second[id - 1] &
-                      (1ull << (not_shared_daa_offset_width_ - 1 - (i - not_shared_cs_id_width_)));
-            if (bit)
-                buffer |= 1ull << buffer_offset;
-
-            if (buffer_offset == 0) {
-                cs_daa_map_.Write(buffer);
-                buffer = 0;
-                buffer_offset = 32;
-            }
-            buffer_offset--;
-        }
+    const auto& larger = spo_map.first.size() > ops_map.first.size() ? spo_map : ops_map;
+    for (size_t i = shared_id_size_; i < larger.first.size(); ++i) {
+        writer.Append(larger.first[i], not_shared_cs_id_width_);
+        writer.Append(larger.second[i], not_shared_daa_offset_width_);
     }
-
-    if (buffer != 0)
-        cs_daa_map_.Write(buffer);
-
+    writer.Finish();
     cs_daa_map_.CloseMap();
 }
 
@@ -156,8 +109,6 @@ uint CsDaaMap::ChararisticSetIdOf(uint id, Permutation permutation) {
 }
 
 uint CsDaaMap::DAAOffsetOf(uint id, Permutation permutation) {
-    if (permutation == Permutation::kOPS && id > shared_cnt_)
-        id -= subject_cnt_;
 
     ulong bit_start = 0;
     uint access_width = 0;
@@ -173,7 +124,7 @@ uint CsDaaMap::DAAOffsetOf(uint id, Permutation permutation) {
         }
     } else {
         bit_start = shared_id_size_ * shared_width_ + (ulong(id) - shared_id_size_ - 1) * not_shared_width_ +
-                    cs_id_width_.second;
+                    not_shared_cs_id_width_;
         access_width = not_shared_daa_offset_width_;
     }
 
@@ -183,6 +134,9 @@ uint CsDaaMap::DAAOffsetOf(uint id, Permutation permutation) {
 }
 
 std::pair<uint, uint> CsDaaMap::DAAOffsetSizeOf(uint id, Permutation permutation) {
+    // Scan previous offsets in the dense OPS domain, skipping the subject-only ID gap.
+    if (permutation == Permutation::kOPS && id > shared_cnt_)
+        id -= subject_cnt_;
     uint end = DAAOffsetOf(id, permutation);
     uint daa_offset_width = (permutation == Permutation::kSPO) ? daa_offset_width_.first : daa_offset_width_.second;
 

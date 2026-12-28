@@ -1,39 +1,31 @@
-#include <tbb/blocked_range.h>
-#include <tbb/combinable.h>
-#include <tbb/global_control.h>
-#include <tbb/parallel_for.h>
-#include <tbb/partitioner.h>
-#include <tbb/task_arena.h>
 #include <atomic>
 #include <chrono>
-#include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
-#include <numeric>
-#include <random>
-#include <thread>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "query/sub_query_executor.hpp"
 #include "utils/disjoint_set_union.hpp"
 #include "utils/join_list.hpp"
 #include "utils/leapfrog_join.hpp"
+#include "utils/query_parallel.hpp"
 
 SubQueryExecutor::SubQueryExecutor(std::shared_ptr<IndexRetriever> index,
                                    const std::vector<SPARQLParser::TriplePattern>& triple_partterns,
                                    bool is_cycle,
-                                   uint limit,
+                                   uint64_t limit,
                                    bool use_order_generator,
                                    uint max_threads)
     : max_threads_(max_threads),
       is_cycle_(is_cycle),
       index_(index),
-      pre_processor_(index, triple_partterns, use_order_generator) {
+      pre_processor_(index, triple_partterns, use_order_generator, max_threads, limit) {
     zero_result_ = false;
     ordering_complete_ = false;
     use_order_generator_ = use_order_generator;
     variable_id_ = 0;
-    first_variable_result_len_ = __UINT32_MAX__;
+    first_variable_result_len_ = SIZE_MAX;
     result_generator_ = nullptr;
     remaining_variables_ = pre_processor_.variables();
     execute_cost_ = std::chrono::duration<double, std::milli>(0);
@@ -43,12 +35,16 @@ SubQueryExecutor::SubQueryExecutor(std::shared_ptr<IndexRetriever> index,
     CPG_value_size = 0;
     CPG_total_size = 0;
 
-    if (pre_processor_.zero_result()) {
+    if (!limit || pre_processor_.zero_result()) {
         zero_result_ = true;
         return;
     }
 
     result_limit_ = limit;
+    // A component consisting of (?s p ?o) has no further join or filter.
+    // Every neighbor is a complete binding, in either dynamic variable order.
+    bounded_edge_ = limit != UINT64_MAX && triple_partterns.size() == 1 &&
+                    remaining_variables_.size() == 2 && !triple_partterns.front().predicate.IsVariable();
 
     result_map_ = std::vector<ResultMap>(pre_processor_.VariableCount());
     result_relation_ = std::vector<std::vector<std::pair<uint, uint>>>();
@@ -63,7 +59,7 @@ std::string SubQueryExecutor::NextVarieble() {
     phmap::flat_hash_map<std::string, uint> degrees;
     std::vector<std::string> candidate_variable;
 
-    for (auto v : remaining_variables_) {
+    for (const auto& v : remaining_variables_) {
         auto vars = pre_processor_.VarsOf(v);
 
         uint neighbor = 0;
@@ -82,330 +78,212 @@ std::string SubQueryExecutor::NextVarieble() {
         candidate_variable = std::vector<std::string>(remaining_variables_.begin(), remaining_variables_.end());
 
     // dynamic greedy order
-    std::sort(candidate_variable.begin(), candidate_variable.end(), [&](std::string a, std::string b) {
+    std::sort(candidate_variable.begin(), candidate_variable.end(), [&](const std::string& a, const std::string& b) {
         if (degrees[a] != degrees[b])
             return degrees[a] < degrees[b];
         return pre_processor_.est_size(a) > pre_processor_.est_size(b);
     });
 
-    // static greedy order
-    // std::sort(candidate_variable.begin(), candidate_variable.end(), [&](std::string a, std::string b) {
-    //     return degrees[a] < degrees[b];
-    // });
-
-    uint max_degree = degrees[candidate_variable.back()];
-    std::vector<std::string> top_candidates;
-    for (const auto& v : candidate_variable) {
-        if (degrees[v] == max_degree)
-            top_candidates.push_back(v);
-    }
-
-    std::string next_variable = top_candidates.back();
-
-    // std::vector<std::string> temp = {"?x9", "?x5", "?x6", "?x10", "?x3", "?x4", "?x8", "?x1", "?x2", "?x7"};
-    // std::vector<std::string> temp = {"?x3", "?x4", "?x2", "?x1"};
-    // std::vector<std::string> temp = {"?name1", "?a1", "?movie", "?a2", "?name2"};
-    // std::vector<std::string> temp = {"?name2", "?a2", "?movie", "?a1", "?name1"};
-    // next_variable = temp[variable_id_];
-
-    return next_variable;
+    return candidate_variable.back();
 }
 
-uint SubQueryExecutor::JoinWorker(const std::vector<Variable*>& vars,
-                                  std::vector<VariableGroup*>& variable_groups,
-                                  ResultMap& result,
-                                  VariableGroup::iterator begin_it,
-                                  VariableGroup::iterator end_it,
-                                  uint target_group_idx,
-                                  uint var_cnt,
-                                  uint key_cnt) {
-    const uint group_cnt = variable_groups.size();
-    if (group_cnt == 0)
-        return 0;
-
-    uint local_result_len = 0;
-    std::vector<VariableGroup::iterator> iterators(group_cnt);
-    std::vector<VariableGroup::iterator> ends(group_cnt);
-
-    for (uint i = 0; i < group_cnt; i++) {
-        if (i == target_group_idx) {
-            iterators[i] = begin_it;
-            ends[i] = end_it;
-        } else {
-            iterators[i] = variable_groups[i]->begin();
-            ends[i] = variable_groups[i]->end();
+std::string SubQueryExecutor::ResolveNextVariable(const std::string& requested) {
+    if (remaining_variables_.empty())
+        return "";
+    if (!requested.empty() && requested != "none" && requested != "None" &&
+        remaining_variables_.contains(requested)) {
+        if (variable_id_ == 0)
+            return requested;
+        auto* vars = pre_processor_.VarsOf(requested);
+        if (vars) {
+            for (const auto& var : *vars) {
+                if (var.is_none)
+                    return requested;
+            }
         }
     }
-
-    auto insert_result = [&](std::vector<uint>* intersection, const std::vector<uint>& key) {
-        if (intersection != nullptr) {
-            if (!intersection->empty()) {
-                auto emplace_result = result.emplace(key, intersection);
-                if (emplace_result.second) {
-                    local_result_len += intersection->size();
-                } else
-                    delete intersection;
-            } else {
-                delete intersection;
-            }
-        }
-    };
-
-    std::vector<uint> key(key_cnt, 0);
-    if (group_cnt == 1) {
-        const auto& group = variable_groups[0];
-        const auto& var_offsets = group->var_offsets;
-        const auto& var_result_offset = group->var_result_offset;
-        auto it = (target_group_idx == 0) ? begin_it : group->begin();
-        auto end = (target_group_idx == 0) ? end_it : group->end();
-
-        if (var_cnt == 1) {
-            for (; it != end; ++it) {
-                uint k = (*it)[var_result_offset[0]];
-                key[0] = k;
-
-                JoinList join_list;
-                if (vars[var_offsets[0]]->is_none)
-                    join_list.AddList(vars[var_offsets[0]]->Retrieve(k));
-                else
-                    join_list.AddList(vars[var_offsets[0]]->PreRetrieve());
-
-                std::vector<uint>* intersection = nullptr;
-                intersection = LeapfrogJoin(join_list);
-
-                // std::span<uint> temp;
-                // if (vars[var_offsets[0]]->is_none) {
-                //     if (auto v = vars[var_offsets[0]]->Retrieve(k))
-                //         temp = std::span(*v);
-                // } else {
-                //     temp = vars[var_offsets[0]]->PreRetrieve();
-                // }
-                // std::vector<uint>* intersection = new std::vector<uint>();
-                // intersection->resize(temp.size());
-                // std::copy(temp.begin(), temp.end(), intersection->begin());
-                insert_result(intersection, key);
-            }
-            return local_result_len;
-        } else {
-            const auto& key_offsets = group->key_offsets;
-            const uint key_offsets_size = key_offsets.size();
-            for (; it != end; ++it) {
-                std::fill(key.begin(), key.end(), 0);
-                std::vector<uint>* intersection = nullptr;
-                const auto& candidate_keys = *it;
-                JoinList join_list;
-                for (uint v = 0; v < key_offsets_size; ++v) {
-                    uint k = candidate_keys[var_result_offset[v]];
-                    uint key_offset = key_offsets[v];
-                    if (key_offset > 0)
-                        key[key_offset - 1] = k;
-
-                    if (vars[var_offsets[v]]->is_none)
-                        join_list.AddList(vars[var_offsets[v]]->Retrieve(k));
-                    else
-                        join_list.AddList(vars[var_offsets[v]]->PreRetrieve());
-                }
-                intersection = LeapfrogJoin(join_list);
-                insert_result(intersection, key);
-            }
-            return local_result_len;
-        }
-    }
-
-    while (true) {
-        JoinList join_list;
-        std::fill(key.begin(), key.end(), 0);
-        bool should_break = false;
-
-        for (uint i = 0; i < group_cnt; i++) {
-            if (iterators[i] == ends[i]) {
-                should_break = true;
-                break;
-            }
-
-            const auto& candidate_keys = *iterators[i];
-            const auto& var_offsets = variable_groups[i]->var_offsets;
-            const auto& key_offsets = variable_groups[i]->key_offsets;
-            const auto& var_result_offset = variable_groups[i]->var_result_offset;
-            const uint key_offsets_size = key_offsets.size();
-            for (uint v = 0; v < key_offsets_size; v++) {
-                uint k = candidate_keys[var_result_offset[v]];
-                uint key_offset = key_offsets[v];
-                if (key_offset > 0)
-                    key[key_offset - 1] = k;
-
-                if (vars[var_offsets[v]]->is_none)
-                    join_list.AddList(vars[var_offsets[v]]->Retrieve(k));
-                else
-                    join_list.AddList(vars[var_offsets[v]]->PreRetrieve());
-            }
-        }
-
-        if (should_break)
-            break;
-
-        std::vector<uint>* intersection = LeapfrogJoin(join_list);
-        insert_result(intersection, key);
-
-        int group_idx = static_cast<int>(group_cnt) - 1;
-        while (group_idx >= 0) {
-            ++iterators[group_idx];
-            if (iterators[group_idx] != ends[group_idx])
-                break;
-            iterators[group_idx] = variable_groups[group_idx]->begin();
-            --group_idx;
-        }
-
-        if (group_idx == -1)
-            break;
-    }
-
-    return local_result_len;
+    return NextVarieble();
 }
 
-uint SubQueryExecutor::ParallelJoin(std::vector<Variable*> vars,
-                                    std::vector<VariableGroup*> variable_groups,
-                                    ResultMap& result,
-                                    bool use_work_sharing) {
-    const uint group_cnt = variable_groups.size();
-    if (group_cnt == 0)
+uint64_t SubQueryExecutor::ParallelJoin(const std::vector<Variable*>& vars,
+                                        const std::vector<VariableGroup*>& groups,
+                                        ResultMap& result) {
+    if (groups.empty())
         return 0;
 
-    uint var_cnt = 0;
-    uint key_cnt = 0;
-    for (auto& group : variable_groups) {
-        for (uint offset : group->key_offsets) {
-            if (offset > 0)
-                key_cnt++;
-            var_cnt++;
-        }
-    }
-
-    uint max_size = 0;
-    uint max_group_idx = 0;
-    for (uint i = 0; i < group_cnt; i++) {
-        uint size = variable_groups[i]->size();
-        if (size == 0)
+    size_t largest = 0, width = 0;
+    const VariableGroup* unary = nullptr;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (!groups[i]->size())
             return 0;
-        if (size > max_size) {
-            max_size = size;
-            max_group_idx = i;
-        }
-    }
-    uint thread_task_cnt = 32;
-    uint num_threads = std::min(static_cast<uint>(variable_groups[max_group_idx]->size() / thread_task_cnt),
-                                static_cast<uint>(max_threads_));
-    if (num_threads <= 1)
-        return JoinWorker(vars, variable_groups, result, variable_groups[max_group_idx]->begin(),
-                          variable_groups[max_group_idx]->end(), max_group_idx, var_cnt, key_cnt);
-
-    if (use_work_sharing) {
-        uint target_chunks = num_threads * 32;
-        uint chunk_size = (max_size + target_chunks - 1) / target_chunks;
-        if (chunk_size < 4)
-            chunk_size = 4;
-
-        uint chunk_cnt = (max_size + chunk_size - 1) / chunk_size;
-
-        // uint chunk_size = 32;
-        // uint thread_chunk_cnt = 5;
-        // uint chunk_cnt = (variable_groups[max_group_idx]->size() + chunk_size - 1) / chunk_size;
-        // num_threads = std::min(static_cast<uint>(chunk_cnt / thread_chunk_cnt), static_cast<uint>(max_threads_));
-
-        std::vector<std::pair<VariableGroup::iterator, VariableGroup::iterator>> ranges;
-        ranges.reserve(chunk_cnt);
-
-        auto base_begin = variable_groups[max_group_idx]->begin();
-        for (uint chunk = 0; chunk < chunk_cnt; ++chunk) {
-            uint begin_idx = chunk * chunk_size;
-            uint end_idx = std::min<uint>(max_size, begin_idx + chunk_size);
-            auto chunk_begin = base_begin + static_cast<std::ptrdiff_t>(begin_idx);
-            auto chunk_end = base_begin + static_cast<std::ptrdiff_t>(end_idx);
-            ranges.emplace_back(chunk_begin, chunk_end);
-        }
-        // std::cout << num_threads << std::endl;
-        std::atomic<size_t> next_range{0};
-        std::atomic<uint> result_len = 0;
-        std::vector<std::thread> threads;
-        threads.reserve(num_threads);
-
-        for (uint t = 0; t < num_threads; ++t) {
-            threads.emplace_back([&, t]() {
-                uint local_result_len = 0;
-                while (true) {
-                    size_t idx = next_range.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= ranges.size())
-                        break;
-                    local_result_len += JoinWorker(vars, variable_groups, result, ranges[idx].first, ranges[idx].second,
-                                                   max_group_idx, var_cnt, key_cnt);
-                }
-                result_len.fetch_add(local_result_len, std::memory_order_relaxed);
-            });
-        }
-
-        for (auto& thread : threads) {
-            if (thread.joinable())
-                thread.join();
-        }
-        return result_len.load(std::memory_order_relaxed);
-    }
-
-    std::atomic<uint> result_len = 0;
-
-    std::vector<std::pair<VariableGroup::iterator, VariableGroup::iterator>> ranges;
-    auto base_begin = variable_groups[max_group_idx]->begin();
-    size_t total_size = variable_groups[max_group_idx]->size();
-    thread_task_cnt = (total_size + num_threads - 1) / num_threads;
-
-    for (uint i = 0; i < num_threads; ++i) {
-        size_t begin_idx = i * thread_task_cnt;
-        size_t end_idx = std::min<size_t>(total_size, (i + 1) * thread_task_cnt);
-
-        if (i == num_threads - 1)
-            end_idx = total_size;
-
-        if (begin_idx < end_idx) {
-            auto chunk_begin = base_begin + static_cast<std::ptrdiff_t>(begin_idx);
-            auto chunk_end = base_begin + static_cast<std::ptrdiff_t>(end_idx);
-            ranges.emplace_back(chunk_begin, chunk_end);
-        }
-    }
-    std::mutex result_mutex;
-    std::vector<std::thread> threads;
-    threads.reserve(num_threads);
-
-    for (const auto& range : ranges) {
-        threads.emplace_back([&, range]() {
-            uint thread_result_len =
-                JoinWorker(vars, variable_groups, result, range.first, range.second, max_group_idx, var_cnt, key_cnt);
-            {
-                std::lock_guard<std::mutex> lock(result_mutex);
-                result_len += thread_result_len;
+        if (groups[i]->size() > groups[largest]->size())
+            largest = i;
+        for (uint slot : groups[i]->key_offsets) {
+            if (slot) {
+                ++width;
+                unary = groups[i];
             }
-        });
+        }
+    }
+    if (!width)
+        throw std::logic_error("CPG requires a connected variable prefix");
+
+    // A constant group contains one placeholder. Prefer the actual
+    // dependency on ties, so a singleton can use the uncached path too.
+    if (width == 1 && !unary->Domain().empty()) {
+        largest = std::find(groups.begin(), groups.end(), unary) - groups.begin();
+    } else {
+        for (auto* var : vars)
+            if (var->is_none)
+                var->PrepareCache();
     }
 
-    for (auto& thread : threads) {
-        if (thread.joinable())
-            thread.join();
+    const size_t rows = groups[largest]->size();
+    const size_t workers = query_parallel::Workers(max_threads_, rows, 64);
+    // A single source domain is distinct by construction. Full-prefix
+    // traversal can repeat the same key and must use synchronized insertion.
+    std::span<const uint> root, domain;
+    if (width == 1) {
+        if (unary->source == 0)
+            root = unary->Domain();
+        else
+            domain = unary->Domain();
     }
-    return result_len;
+    result.Prepare(width, workers, rows, root, first_variable_range_.first, domain);
+
+    struct Totals {
+        uint64_t values = 0;
+        size_t entries = 0;
+    };
+    std::vector<Totals> totals(workers);
+    const size_t chunk = workers == 1 ? rows :
+        std::max<size_t>(4, query_parallel::DivideUp(rows, 32 * workers));
+    std::atomic<size_t> next{0};
+    query_parallel::Run(workers, [&](size_t tid) {
+        Totals local;
+        std::vector<uint> key(width), decoded, intersection;
+        JoinList lists;
+        std::vector<VariableGroup::iterator> it(groups.size()), ends(groups.size());
+        auto insert = [&](std::span<const uint> values, size_t ordinal) {
+            if (values.empty())
+                return;
+            // Every successful source binding supports its value, including
+            // duplicate keys. Count each stored list only once for the selector.
+            for (size_t i = 0; i < groups.size(); ++i)
+                if (groups[i]->support)
+                    groups[i]->support->Insert((*it[i])[groups[i]->source_column]);
+            if (result.Insert(key, values, tid, ordinal)) {
+                local.values += values.size();
+                ++local.entries;
+            }
+        };
+
+        // VI-B. Dynamically claim disjoint slices of the largest group.
+        while (true) {
+            const size_t begin = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (begin >= rows)
+                break;
+            const size_t end = std::min(rows, begin + chunk);
+            for (size_t i = 0; i < groups.size(); ++i) {
+                it[i] = groups[i]->begin();
+                ends[i] = groups[i]->end();
+            }
+            const auto first = groups[largest]->begin() + begin;
+            it[largest] = first;
+            ends[largest] = groups[largest]->begin() + end;
+            if (width == 1 && groups[largest] == unary && !unary->Domain().empty()) {
+                auto* dependency = vars[unary->var_offsets.front()];
+                if (bounded_edge_) {
+                    // Each worker may stop only after it alone has supplied
+                    // enough complete bindings. No shared counter or race.
+                    for (auto& row = it[largest]; row != ends[largest]; ++row) {
+                        key[0] = (*row)[0];
+                        const auto remaining = result_limit_ - local.values;
+                        const auto pid = dependency->triple_constant_id;
+                        if (dependency->position == Position::kObject)
+                            index_->GetBySP(key[0], pid, decoded, 1, remaining);
+                        else
+                            index_->GetByOP(key[0], pid, decoded, 1, remaining);
+                        insert(decoded, row.ordinal());
+                        if (local.values >= result_limit_)
+                            break;
+                    }
+                    if (local.values >= result_limit_)
+                        break;
+                    continue;
+                }
+                for (auto& row = it[largest]; row != ends[largest]; ++row) {
+                    key[0] = (*row)[0];
+                    dependency->RetrieveUncached(key[0], decoded);
+                    if (decoded.empty())
+                        continue;
+                    if (vars.size() == 1) {
+                        insert(decoded, row.ordinal());
+                        continue;
+                    }
+                    lists.Reset();
+                    lists.AddList(decoded);
+                    for (auto* var : vars)
+                        if (var != dependency)
+                            lists.AddList(var->pre_retrieve);
+                    LeapfrogJoin(lists, intersection);
+                    insert(intersection, row.ordinal());
+                }
+                continue;
+            }
+            while (true) {
+                lists.Reset();
+                size_t ordinal = 0;
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const auto& group = *groups[i];
+                    auto row = *it[i];
+                    for (size_t j = 0; j < group.var_offsets.size(); ++j) {
+                        auto* var = vars[group.var_offsets[j]];
+                        const auto slot = group.key_offsets[j];
+                        if (slot) {
+                            const uint bound = row[group.var_result_offset[j]];
+                            key[slot - 1] = bound;
+                            if (width == 1)
+                                ordinal = it[i].ordinal();
+                            lists.AddList(var->Retrieve(bound));
+                        } else {
+                            lists.AddList(var->pre_retrieve);
+                        }
+                    }
+                }
+                LeapfrogJoin(lists, intersection);
+                insert(intersection, ordinal);
+                size_t i = groups.size();
+                while (i && ++it[i - 1] == ends[i - 1]) {
+                    --i;
+                    it[i] = i == largest ? first : groups[i]->begin();
+                }
+                if (!i)
+                    break;
+            }
+        }
+        totals[tid] = local;
+    });
+    Totals total;
+    for (const auto& part : totals) {
+        total.values += part.values;
+        total.entries += part.entries;
+    }
+    result.Finalize(total.entries);
+    return total.values;
 }
 
-uint SubQueryExecutor::FirstVariableJoin(std::vector<Variable*> vars, ResultMap& result) {
-    std::vector<std::span<uint>> lists(vars.size());
-    std::vector<std::thread> retrieve_threads;
-    for (size_t i = 0; i < vars.size(); ++i)
-        retrieve_threads.emplace_back([&, i]() { lists[i] = vars[i]->PreRetrieve(); });
-
-    for (auto& th : retrieve_threads) {
-        if (th.joinable())
-            th.join();
+uint64_t SubQueryExecutor::FirstVariableJoin(const std::vector<Variable*>& vars, ResultMap& result) {
+    if (vars.size() == 1) {
+        result.BorrowRoot(vars.front()->pre_retrieve);
+        return result.Root().size();
     }
-    std::vector<uint>* final_result = ParallelLeapfrogJoin(lists, max_threads_);
-
-    result.emplace(std::vector<uint>(vars.size(), 0), final_result);
-    return final_result->size();
+    std::vector<std::span<uint>> lists;
+    lists.reserve(vars.size());
+    for (auto* var : vars)
+        lists.push_back(var->pre_retrieve);
+    result.SetRoot(ParallelLeapfrogJoin(lists, max_threads_));
+    return result.Root().size();
 }
 
 std::vector<VariableGroup::Group> SubQueryExecutor::GetVariableGroup() {
@@ -486,24 +364,6 @@ std::vector<VariableGroup::Group> SubQueryExecutor::GetVariableGroup() {
         result.push_back(group);
     }
 
-    // for (uint i = 0; i < result.size(); i++) {
-    //     std::cout << "group: " << std::endl;
-    //     std::cout << "dependencies: ";
-    //     for (const auto& dep_vec : result[i].dependencies) {
-    //         std::cout << "[";
-    //         for (uint x : dep_vec)
-    //             std::cout << x << " ";
-    //         std::cout << "]";
-    //     }
-    //     std::cout << std::endl;
-    //     std::cout << "variables: ";
-    //     std::cout << "[";
-    //     for (uint x : result[i].var_offsets)
-    //         std::cout << x << " ";
-    //     std::cout << "]";
-    //     std::cout << std::endl;
-    // }
-
     return result;
 }
 
@@ -532,29 +392,29 @@ std::vector<VariableGroup*> SubQueryExecutor::GetResultRelationAndVariableGroup(
     auto begin = std::chrono::high_resolution_clock::now();
     std::vector<VariableGroup*> variable_groups;
     for (auto& group : var_idx_group) {
-        if (group.var_offsets.size() > 1) {
-            variable_groups.push_back(
-                new VariableGroup(result_map_, first_variable_range_, result_relation_, group, max_threads_));
+        bool full = mode_ == RedundancyMode::FullTraversal && variable_id_ > 1 &&
+                    !group.dependencies.front().empty();
+        if (full || group.var_offsets.size() > 1) {
+            variable_groups.push_back(new VariableGroup(result_map_, first_variable_range_, result_relation_,
+                                                         group, max_threads_, full ? variable_id_ : 0));
+        } else if (group.dependencies.front().empty()) {
+            variable_groups.push_back(new VariableGroup(group));
         } else {
-            std::vector<uint> ancestor = group.dependencies.front();
-            if (ancestor.size()) {
-                bool use_optimization = true;
-                // if (variable_id_ == 3 || variable_id_ == 4)
-                //     use_optimization = false;
-                if (use_optimization) {
-                    if (ancestor.front() != 0) {
-                        variable_groups.push_back(new VariableGroup(result_map_[ancestor.front()], group));
-                    } else {
-                        variable_groups.push_back(new VariableGroup(result_map_[ancestor.front()],
-                                                                    first_variable_range_, group, max_threads_));
-                    }
-                } else {
-                    variable_groups.push_back(
-                        new VariableGroup(result_map_, first_variable_range_, result_relation_, group, max_threads_));
-                }
-            } else {
-                variable_groups.push_back(new VariableGroup(group));
-            }
+            const uint parent = group.dependencies.front().front();
+            if (parent == 0)
+                variable_groups.push_back(new VariableGroup(result_map_[0], first_variable_range_, group, max_threads_));
+            else
+                variable_groups.push_back(new VariableGroup(result_map_[parent], group));
+        }
+        auto& bindings = *variable_groups.back();
+        if (bindings.source < 0 || !bindings.size())
+            continue;
+        if (stats_)
+            stats_->bindings += bindings.size();
+        if (mode_ == RedundancyMode::SourceAndBloom && plan_[bindings.source].second.size() > 1) {
+            bindings.support = std::make_unique<SourceFilter>(bindings.size(), stats_ ? &stats_->rejected : nullptr);
+            if (stats_)
+                ++stats_->filters;
         }
     }
     auto end = std::chrono::high_resolution_clock::now();
@@ -563,14 +423,14 @@ std::vector<VariableGroup*> SubQueryExecutor::GetResultRelationAndVariableGroup(
     return variable_groups;
 }
 
-void SubQueryExecutor::UpdateStatus(std::string variable, uint result_len) {
+void SubQueryExecutor::UpdateStatus(std::string variable, uint64_t result_len) {
     zero_result_ = result_len ? false : true;
 
     if (variable_id_ == 0) {
         first_variable_result_len_ = result_len;
         batch_size_ = first_variable_result_len_ > result_limit_ ? result_limit_ : first_variable_result_len_;
         if (remaining_variables_.size() != 1) {
-            if (result_limit_ != __UINT32_MAX__) {
+            if (result_limit_ != UINT64_MAX) {
                 batch_size_ /= 10;
                 if (is_cycle_ && first_variable_result_len_ > 2000000)
                     batch_size_ = first_variable_result_len_ / 100;
@@ -585,25 +445,32 @@ void SubQueryExecutor::UpdateStatus(std::string variable, uint result_len) {
                 //     batch_size_ /= 2;
             }
         }
+        // Every root of an isolated binary predicate has at least one
+        // neighbor. Never inflate a tiny component limit to a large batch.
+        if (bounded_edge_)
+            batch_size_ = std::min<uint64_t>(batch_size_, result_limit_);
         first_variable_range_ = {0, batch_size_};
     }
 
     if (variable_id_ == pre_processor_.VariableCount() - 1)
         ordering_complete_ = true;
 
-    // if (pre_processor_.use_order_generator())
     pre_processor_.UpdateQueryGraph(variable, result_len);
-    // std::cout << pre_processor_.query_graph() << std::endl;
 
     variable_id_++;
     remaining_variables_.erase(variable);
 }
 
-uint SubQueryExecutor::ProcessNextVariable(std::string variable) {
+uint64_t SubQueryExecutor::ProcessNextVariable(std::string variable) {
     auto begin = std::chrono::high_resolution_clock::now();
 
     std::vector<Variable*> next_vars;
     if (!ordering_complete_) {
+        variable = ResolveNextVariable(variable);
+        if (variable.empty()) {
+            zero_result_ = true;
+            return 0;
+        }
         variable_order_.push_back(variable);
 
         for (auto& var : *pre_processor_.VarsOf(variable))
@@ -611,33 +478,34 @@ uint SubQueryExecutor::ProcessNextVariable(std::string variable) {
         plan_.push_back({variable, next_vars});
         for (auto& var : plan_.back().second)
             var->var_id = variable_id_;
-        std::vector<std::thread> vars_threads;
-        for (auto& var : plan_.back().second) {
-            vars_threads.emplace_back([var]() {
-                if (var->connection && var->connection->var_id == -1)
-                    var->connection->is_none = true;
-                if (!var->is_none)
-                    var->PreRetrieve();
-            });
-        }
-        for (auto& th : vars_threads) {
-            if (th.joinable())
-                th.join();
+        for (auto* var : next_vars) {
+            if (var->connection && var->connection->var_id == -1)
+                var->connection->is_none = true;
+            if (!var->is_none)
+                var->PreRetrieve();
         }
     } else {
+        if (variable_id_ >= plan_.size()) {
+            zero_result_ = true;
+            return 0;
+        }
         next_vars = plan_[variable_id_].second;
     }
 
-    std::vector<VariableGroup*> variable_groups = GetResultRelationAndVariableGroup(next_vars);
-
-    uint result_len = 0;
-    if (variable_id_ != 0)
-        result_len = ParallelJoin(next_vars, variable_groups, result_map_[variable_id_], true);
-    else
-        result_len = FirstVariableJoin(next_vars, result_map_[variable_id_]);
-    // std::cout << "result_len: " << result_len << std::endl;
-    for (auto& group : variable_groups)
-        group->~VariableGroup();
+    uint64_t result_len;
+    if (variable_id_ == 0) {
+        result_len = FirstVariableJoin(next_vars, result_map_[0]);
+    } else {
+        auto variable_groups = GetResultRelationAndVariableGroup(next_vars);
+        result_len = ParallelJoin(next_vars, variable_groups, result_map_[variable_id_]);
+        for (auto* group : variable_groups) {
+            if (group->support)
+                result_map_[group->source].Publish(std::move(group->support));
+            delete group;
+        }
+    }
+    if (stats_)
+        stats_->candidate_values += result_len;
     UpdateStatus(variable, result_len);
 
     auto end = std::chrono::high_resolution_clock::now();
@@ -646,25 +514,38 @@ uint SubQueryExecutor::ProcessNextVariable(std::string variable) {
 }
 
 bool SubQueryExecutor::UpdateFirstVariableRange() {
-    first_variable_range_.first = first_variable_range_.second;
-    if (result_generator_) {
-        uint max = first_variable_result_len_ > result_limit_ ? result_limit_ : first_variable_result_len_;
-        if (max != result_generator_->ResultsSize()) {
-            batch_size_ *= 0.8 + (max - result_generator_->ResultsSize()) * 1.0 / max;
-        }
-    }
-    first_variable_range_.second += batch_size_;
-
-    if (first_variable_range_.first >= first_variable_result_len_)
+    // Only the root survives batch changes. Its previous filter describes
+    // the old slice and must not eliminate candidates from the next slice.
+    if (!result_map_.empty())
+        result_map_[0].Publish(nullptr);
+    const size_t start = first_variable_range_.second;
+    if (start >= first_variable_result_len_)
         return true;
-
+    const size_t remaining = first_variable_result_len_ - start;
+    if (result_generator_ && result_limit_ != UINT64_MAX) {
+        const uint64_t emitted = result_generator_->ResultsSize();
+        if (emitted >= result_limit_)
+            return true;
+        // Output rows and root positions are different units. Bound the
+        // factor by remaining demand and guarantee strictly positive progress.
+        const double factor = 0.8 + double(result_limit_ - emitted) / result_limit_;
+        batch_size_ = std::max<size_t>(1, size_t(batch_size_ * factor));
+    }
+    first_variable_range_ = {start, start + std::min(remaining, batch_size_)};
     return false;
 }
 
 void SubQueryExecutor::Reset() {
     if (!ordering_complete_) {
+        if (!result_map_.empty())
+            result_map_[0].Publish(nullptr);
         for (size_t i = 1; i < result_map_.size(); ++i)
             result_map_[i].clear();
+        if (plan_.empty()) {
+            variable_id_ = 0;
+            zero_result_ = false;
+            return;
+        }
         variable_id_ = 1;
         zero_result_ = false;
 
@@ -684,46 +565,39 @@ void SubQueryExecutor::Reset() {
         for (auto& rel : result_relation_)
             rel.clear();
 
-        if (use_order_generator_)
-            pre_processor_.ResetQueryGraph();
+        // A failed batch can leave the dynamic planner with stale estimates
+        // and variables marked as visited. Only the root survives the reset.
+        pre_processor_.ResetQueryGraph();
     }
 }
 
-void SubQueryExecutor::Query() {
+void SubQueryExecutor::Query(RedundancyMode mode, TraversalStats* stats) {
+    mode_ = mode;
+    stats_ = stats;
     if (zero_result_)
         return;
 
     while (!ordering_complete()) {
-        // std::cout << "-------------------------------" << std::endl;
         if (UpdateFirstVariableRange())
             break;
 
         while (!query_end()) {
             std::string next_variable = NextVarieble();
 
-            auto begin = std::chrono::high_resolution_clock::now();
             ProcessNextVariable(next_variable);
-            std::chrono::duration<double, std::milli> time = std::chrono::high_resolution_clock::now() - begin;
-            std::cout << variable_id_ << " " << "Processing " << next_variable << " takes: " << time.count() << " ms"
-                      << std::endl;
         }
-        // CPGSize();
         Reset();
     }
     PostProcess();
-    // std::cout << "[Query] result_map_ value memory: " << CPG_value_size << " bytes ("
-    //           << CPG_value_size / 1024.0 / 1024.0 << " MB)" << std::endl;
-    // std::cout << "[Query] result_map_ total memory: " << CPG_total_size << " bytes ("
-    //           << CPG_total_size / 1024.0 / 1024.0 << " MB)" << std::endl;
 }
 
 void SubQueryExecutor::PostProcess() {
+    if (!ordering_complete_ || result_map_.empty())
+        return;
     result_generator_ = new ResultGenerator(result_relation_, result_limit_, max_threads_);
     if (result_generator_->Update(result_map_, first_variable_range_))
         return;
     while (true) {
-        // std::cout << "-------------------------------" << std::endl;
-
         variable_id_ = 1;
         zero_result_ = false;
         if (UpdateFirstVariableRange())
@@ -732,18 +606,13 @@ void SubQueryExecutor::PostProcess() {
         auto begin = std::chrono::high_resolution_clock::now();
         for (size_t i = 1; i < result_map_.size(); ++i)
             result_map_[i].clear();
-        execute_cost_ -= std::chrono::high_resolution_clock::now() - begin;
+        execute_cost_ += std::chrono::high_resolution_clock::now() - begin;
 
         for (uint id = 1; id < variable_order_.size(); id++) {
-            // auto begin = std::chrono::high_resolution_clock::now();
             ProcessNextVariable(variable_order_[id]);
-            // std::chrono::duration<double, std::milli> time = std::chrono::high_resolution_clock::now() - begin;
-            // std::cout << variable_id_ << " " << "Processing " << variable_order_[id] << " takes: " << time.count()
-            //           << " ms" << std::endl;
             if (zero_result_)
                 break;
         }
-        // CPGSize();
         if (variable_id_ == variable_order_.size())
             if (result_generator_->Update(result_map_, first_variable_range_))
                 break;
@@ -754,7 +623,7 @@ std::pair<ResultGenerator::iterator, ResultGenerator::iterator> SubQueryExecutor
     return {result_generator_->begin(), result_generator_->end()};
 }
 
-uint SubQueryExecutor::ResultSize() {
+uint64_t SubQueryExecutor::ResultSize() {
     if (result_generator_)
         return result_generator_->ResultsSize();
     return 0;
@@ -765,34 +634,13 @@ void SubQueryExecutor::CPGSize() {
     uint64_t value_mem_bytes = 0;
     uint64_t total_mem_bytes = 0;
 
-    constexpr uint32_t kSubmapCount = 1u << 7;  // parallel_flat_hash_map submaps
-
-    for (const auto& rm : result_map_) {
-        // Container object itself.
-        total_mem_bytes += sizeof(rm);
-
-        const uint64_t bucket_cnt = rm.bucket_count();  // slots across all submaps
-
-        // Slots + control bytes (ctrl byte per slot). value_type already holds key pointer pair.
-        total_mem_bytes += bucket_cnt * (sizeof(ResultMap::value_type) + 1);
-
-        // Internal locks for parallel_flat_hash_map.
-        total_mem_bytes += static_cast<uint64_t>(kSubmapCount) * sizeof(std::mutex);
-
-        for (const auto& [key, val_ptr] : rm) {
-            // Key dynamic storage (vector buffer).
-            total_mem_bytes += static_cast<uint64_t>(key.capacity()) * sizeof(uint);
-
-            // Value vector dynamic storage.
-            if (val_ptr) {
-                uint64_t val_bytes = sizeof(*val_ptr) + static_cast<uint64_t>(val_ptr->capacity()) * sizeof(uint);
-                value_mem_bytes += val_bytes;
-                total_mem_bytes += val_bytes;
-            }
-        }
+    for (const auto& map : result_map_) {
+        total_mem_bytes += map.StorageBytes();
+        map.ForEachList([&](const auto& list) { value_mem_bytes += list.size() * sizeof(uint); });
     }
-    CPG_value_size += value_mem_bytes;
-    CPG_total_size += total_mem_bytes;
+
+    CPG_value_size = std::max<long>(CPG_value_size, value_mem_bytes);
+    CPG_total_size = std::max<long>(CPG_total_size, total_mem_bytes);
 
     std::cout << "[Query] result_map_ value memory: " << value_mem_bytes << " bytes ("
               << value_mem_bytes / 1024.0 / 1024.0 << " MB)" << std::endl;
@@ -801,44 +649,7 @@ void SubQueryExecutor::CPGSize() {
 }
 
 SubQueryExecutor::~SubQueryExecutor() {
-    if (zero_result_)
-        return;
-
-    constexpr size_t kParallelCleanupThreshold = 4096;
-
-    size_t total_values = 0;
-    for (auto& map : result_map_)
-        total_values += map.size();
-
-    if (total_values) {
-        std::vector<ResultMap::mapped_type> cleanup_buffer;
-        cleanup_buffer.reserve(total_values);
-
-        for (auto& map : result_map_) {
-            for (auto& entry : map)
-                cleanup_buffer.push_back(entry.second);
-        }
-
-        if (max_threads_ <= 1 || cleanup_buffer.size() < kParallelCleanupThreshold) {
-            for (auto* ptr : cleanup_buffer)
-                delete ptr;
-        } else {
-            tbb::global_control thread_limiter(tbb::global_control::max_allowed_parallelism, max_threads_);
-            tbb::parallel_for(tbb::blocked_range<size_t>(0, cleanup_buffer.size()),
-                              [&cleanup_buffer](const tbb::blocked_range<size_t>& range) {
-                                  for (size_t i = range.begin(); i != range.end(); ++i)
-                                      delete cleanup_buffer[i];
-                              });
-        }
-    }
-
-    for (auto& map : result_map_)
-        map.clear();
-    result_relation_.clear();
-    if (result_generator_) {
-        delete result_generator_;
-        result_generator_ = nullptr;
-    }
+    delete result_generator_;
 }
 
 double SubQueryExecutor::preprocess_cost() {
@@ -854,7 +665,7 @@ double SubQueryExecutor::build_group_cost() {
 }
 
 double SubQueryExecutor::gen_result_cost() {
-    if (zero_result_)
+    if (!result_generator_)
         return 0;
     return result_generator_->gen_cost();
 }

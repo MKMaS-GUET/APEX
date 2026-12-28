@@ -1,105 +1,48 @@
-#ifndef JOIN_LIST_HPP
-#define JOIN_LIST_HPP
+#pragma once
 
-#include <iterator>
-#include <memory>
+#include <algorithm>
 #include <span>
-#include <string>
 #include <vector>
 
+// Non-owning, per-worker LFJ cursors. Lists stay ordered by their initial
+// values. Reset retains the buffers across intersections in the same layer.
 class JoinList {
-    /**
-     * @brief A vector that holds a collection of spans, where each span represents
-     *        a sorted list.
-     */
     std::vector<std::span<uint>> lists_;
-
-    /**
-     * @brief A vector storing iterators pointing to the current positions
-     *        within lists in lists_.
-     */
-    std::vector<std::span<uint>::iterator> list_current_pos_;
-
-    bool using_bin_search_ = true;
-
-    std::vector<std::vector<uint>*> need_to_delete_;
-
-    bool has_empty_;
+    std::vector<uint*> positions_;
+    bool empty_ = false;
 
    public:
-    JoinList();
+    JoinList() = default;
+    explicit JoinList(const std::vector<std::span<uint>>& lists) { AddLists(lists); }
 
-    JoinList(std::vector<std::span<uint>>& lists);
-
-    /**
-     * @brief Adds a single list to the collection according to its first value.
-     * @param list A span representing the list to be added.
-     */
-    void AddList(const std::span<uint>& list);
-
-    void AddList(std::vector<uint>* list);
-
-    /**
-     * @brief Adds multiple lists to the collection.
-     * @param lists A vector of spans representing the lists to be added.
-     */
-    void AddLists(const std::vector<std::span<uint>>& lists);
-
-    /**
-     * @brief Updates the current positions in list_current_pos_ of all lists in the collection.
-     */
-    void UpdateCurrentPostion();
-
-    /**
-     * @brief Moves the current position of i-th list to the first value that bigger then val.
-     * @param i The index of the list to seek in.
-     * @param val The value to seek.
-     */
-    void Seek(int i, uint val);
-
-    /**
-     * @brief Retrieves the current value of the i-th list.
-     * @param i The index of the list.
-     * @return The first value of the i-th list after sorting.
-     */
-    uint GetCurrentValOfList(int i);
-
-    /**
-     * @brief Advances the current position of the i-th list to the next value.
-     * @param i The index of the list to update.
-     */
-    void NextVal(int i);
-
-    /**
-     * @brief Retrieves a list by its index.
-     * @param i The index of the list to retrieve.
-     * @return A span representing the list at the specified index.
-     */
-    std::span<uint> GetListByIndex(int i);
-
-    /**
-     * @brief Checks if any list in the collection is empty.
-     * @return True if at least one list is empty, false otherwise.
-     */
-    bool HasEmpty();
-
-    /**
-     * @brief Checks if the iterator of the i-th list has reached the end.
-     * @param i The index of the list to check.
-     * @return True if the iterator is at the end, false otherwise.
-     */
-    bool AtEnd(int i);
-
-    /**
-     * @brief Clears all lists from the collection.
-     */
-    void Clear();
-
-    /**
-     * @brief Retrieves the number of lists in the collection.
-     * @return The number of lists.
-     */
-    int Size();
+    void AddList(std::span<uint> list);
+    void AddList(std::vector<uint>* list) { AddList(list ? std::span(*list) : std::span<uint>{}); }
+    void AddLists(const std::vector<std::span<uint>>& lists) {
+        for (auto list : lists)
+            AddList(list);
+    }
+    void Reset() {
+        lists_.clear();
+        positions_.clear();
+        empty_ = false;
+    }
+    void UpdateCurrentPostion() {
+        positions_.clear();
+        for (auto list : lists_)
+            positions_.push_back(list.data());
+    }
+    void Seek(size_t i, uint val) {
+        auto*& cur = positions_[i];
+        auto* end = lists_[i].data() + lists_[i].size();
+        // LFJ calls seek only when *cur < val. Try the next value before
+        // doing a logarithmic search of the remaining suffix.
+        if (++cur != end && *cur < val)
+            cur = std::lower_bound(cur + 1, end, val);
+    }
+    uint GetCurrentValOfList(size_t i) const { return *positions_[i]; }
+    void NextVal(size_t i) { ++positions_[i]; }
+    std::span<uint> GetListByIndex(size_t i) const { return lists_[i]; }
+    bool HasEmpty() const { return empty_ || lists_.empty(); }
+    bool AtEnd(size_t i) const { return positions_[i] == lists_[i].data() + lists_[i].size(); }
+    size_t Size() const { return lists_.size(); }
 };
-
-#endif

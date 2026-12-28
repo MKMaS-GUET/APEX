@@ -18,21 +18,22 @@ class QueryGraph {
 
     struct InitialStatus {
         phmap::flat_hash_map<uint, int> vertex_status;
-        phmap::flat_hash_map<uint, uint> est_size;
+        phmap::flat_hash_map<uint, uint64_t> est_size;
         phmap::flat_hash_map<uint, uint> est_size_updated;
     };
 
     phmap::flat_hash_map<std::string, uint> vertexes_;
     // -1:被选择过 0:没有被选择 1:下一步可选
     phmap::flat_hash_map<uint, int> vertex_status_;
-    phmap::flat_hash_map<uint, uint> est_size_;
+    phmap::flat_hash_map<uint, uint64_t> est_size_;
     phmap::flat_hash_map<uint, uint> est_size_updated_;
 
     phmap::flat_hash_map<uint, uint> vertex_degree_;
     phmap::flat_hash_map<uint, std::vector<Edge>> adjacency_list_;
 
     InitialStatus init_status;
-    bool is_first_variable_;
+    std::vector<std::vector<uint>> neighbors_;
+    bool is_first_variable_ = true;
 
    public:
     QueryGraph() = default;
@@ -45,11 +46,11 @@ class QueryGraph {
 
     void Reset();
 
-    void UpdateQueryGraph(std::string variable, uint result_map_len);
+    void UpdateQueryGraph(std::string variable, uint64_t result_map_len);
 
     std::string ToString();
 
-    uint est_size(std::string var);
+    uint64_t est_size(std::string var);
 };
 
 #endif

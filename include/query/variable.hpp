@@ -33,14 +33,9 @@ struct Variable {
 
     int var_id;
 
-    phmap::parallel_flat_hash_map<uint,
-                                  std::vector<uint>*,
-                                  phmap::Hash<uint>,
-                                  std::equal_to<uint>,
-                                  std::allocator<std::pair<const uint, std::vector<uint>*>>,
-                                  6,
-                                  std::mutex>
-        cache;
+    // Only the general multi-binding path needs an index-list cache.
+    void PrepareCache();
+    void SetDomain(std::unique_ptr<std::vector<uint>> values);
 
     Variable();
 
@@ -52,14 +47,18 @@ struct Variable {
              Position triple_constant_pos,
              std::shared_ptr<IndexRetriever> index);
 
-    ~Variable();
-
     std::vector<uint>* Retrieve(uint key);
+    void RetrieveUncached(uint key, std::vector<uint>& result);
 
     std::span<uint> PreRetrieve();
 
    private:
+    using CachedList = std::unique_ptr<std::vector<uint>>;
+    using Cache = phmap::parallel_flat_hash_map<uint, CachedList, phmap::Hash<uint>, std::equal_to<uint>,
+                                               std::allocator<std::pair<const uint, CachedList>>, 6, std::mutex>;
+    std::unique_ptr<Cache> cache_;
     std::shared_ptr<IndexRetriever> index_;
+    std::unique_ptr<std::vector<uint>> owned_pre_retrieve_;
 };
 
 #endif

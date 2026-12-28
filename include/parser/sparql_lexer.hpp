@@ -59,12 +59,14 @@ class SPARQLLexer {
         return '\t' != curr && ' ' != curr && '\n' != curr && '\r' != curr;
     }
 
+    inline bool AtEnd() const { return current_pos_ == raw_sparql_string_.end(); }
+
    public:
     explicit SPARQLLexer(std::string raw_sparql_string);
 
     ~SPARQLLexer() = default;
 
-    inline bool HasNext() { return token_stop_pos_ != raw_sparql_string_.end(); }
+    inline bool HasNext() const { return PutBack_ != TokenT::kNone || !AtEnd(); }
 
     TokenT GetNextTokenType();
 
