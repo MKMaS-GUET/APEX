@@ -1,8 +1,9 @@
-const LINES_PER_BATCH = 100000;
+const CHUNK_TARGET_BYTES = 16 * 1024 * 1024; // 16MB per batch for large files
 const LARGE_FILE_THRESHOLD_BYTES = 1024 * 1024 * 1024; // 1GB
 const UPLOAD_PROGRESS_START = 5;
 const UPLOAD_PROGRESS_END = 55;
 const CREATE_PROGRESS_START = 55;
+const DB_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const state = {
   activeDatabase: null,
@@ -10,7 +11,9 @@ const state = {
   existingDatabases: [],
   loadedDatabases: [],
   existingDetails: [],
+  lastQueryData: null,
   createInProgress: false,
+  actionInProgress: false,
   createTask: null,
   createProgressTimer: null
 };
@@ -38,6 +41,7 @@ const els = {
   deleteDbBtn: document.getElementById('deleteDbBtn'),
   selectedFileName: document.getElementById('selectedFileName'),
 
+  clearQueryBtn: document.getElementById('clearQueryBtn'),
   runQueryBtn: document.getElementById('runQueryBtn'),
   queryInput: document.getElementById('queryInput'),
 
@@ -46,6 +50,7 @@ const els = {
   metricCols: document.getElementById('metricCols'),
   metricDensity: document.getElementById('metricDensity'),
 
+  copyCsvBtn: document.getElementById('copyCsvBtn'),
   resultDbBadge: document.getElementById('resultDbBadge'),
   resultMeta: document.getElementById('resultMeta'),
   resultTableHead: document.querySelector('#resultTable thead'),
@@ -59,6 +64,15 @@ const els = {
   progressPercentText: document.getElementById('progressPercentText'),
   cancelCreateBtn: document.getElementById('cancelCreateBtn')
 };
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function formatNumber(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value)))
@@ -100,11 +114,11 @@ function formatBytes(value) {
 function showToast(message, isError = false) {
   els.toast.textContent = message;
   els.toast.style.background = isError
-    ? 'rgba(130, 27, 27, 0.92)'
-    : 'rgba(19, 33, 47, 0.92)';
+    ? 'rgba(130, 27, 27, 0.94)'
+    : 'rgba(19, 33, 47, 0.94)';
   els.toast.classList.add('show');
   clearTimeout(showToast._timer);
-  showToast._timer = setTimeout(() => els.toast.classList.remove('show'), 2600);
+  showToast._timer = setTimeout(() => els.toast.classList.remove('show'), 2800);
 }
 
 async function api(path, options = {}) {
@@ -113,8 +127,8 @@ async function api(path, options = {}) {
     headers['Content-Type'] = headers['Content-Type'] || 'application/json';
 
   const response = await fetch(path, {
-    headers,
-    ...options
+    ...options,
+    headers
   });
 
   const text = await response.text();
@@ -138,45 +152,79 @@ function setActiveDatabaseStats(stats) {
   els.statTriples.textContent = formatTripleValue(stats);
 }
 
+function syncButtonStates() {
+  const locked = state.createInProgress || state.actionInProgress;
+  els.refreshAllBtn.disabled = locked;
+  els.createDbName.disabled = state.createInProgress;
+  els.createFileInput.disabled = state.createInProgress;
+  els.chooseFileBtn.disabled = locked;
+  els.createSubmitBtn.disabled = locked;
+  els.existingDbSelect.disabled = locked || !state.existingDatabases.length;
+  els.loadSubmitBtn.disabled = locked || !state.existingDatabases.length;
+  els.deleteDbBtn.disabled = locked || !state.existingDatabases.length;
+  els.queryInput.disabled = state.createInProgress;
+  els.clearQueryBtn.disabled = state.createInProgress;
+  els.cancelCreateBtn.disabled = !state.createInProgress;
+  if (els.runQueryBtn.textContent !== '查询中...')
+    els.runQueryBtn.disabled = locked || !state.activeDatabase;
+}
+
 function renderDatabaseStatsCards() {
   const detailsMap = new Map(state.existingDetails.map((item) => [item.name, item]));
-  els.allDatabaseStatsCards.innerHTML = state.existingDatabases.length
-    ? state.existingDatabases.map((name) => {
-      const detail = detailsMap.get(name) || { stats: {} };
-      const stats = detail.stats || {};
-      const activeTag = detail.active ? '<span class="snapshot-active">当前</span>' : '';
-      const loadedTag = detail.loaded ? '<span class="snapshot-active">已加载</span>' : '';
-      const tag = activeTag || loadedTag;
-        return `
-          <article class="snapshot-card">
-            <div class="snapshot-head">
-              <span class="snapshot-name">${name}</span>
-              ${tag}
-            </div>
-            <div class="snapshot-sections">
-              <section class="snapshot-section">
-                <p class="snapshot-section-title">Triples</p>
-                <p class="snapshot-section-value">${formatTripleValue(stats)}</p>
-              </section>
-              <div class="snapshot-size-grid">
-                <div class="snapshot-item"><span class="k">索引总大小</span><span class="v">${formatBytes(detail.index_size_bytes)}</span></div>
-                <div class="snapshot-item"><span class="k">字典总大小</span><span class="v">${formatBytes(detail.dictionary_size_bytes)}</span></div>
-                <div class="snapshot-item"><span class="k">总占用空间</span><span class="v">${formatBytes(detail.total_size_bytes)}</span></div>
-              </div>
-            </div>
-          </article>`;
-      }).join('')
-    : '<article class="snapshot-card">暂无数据库</article>';
+  const selectedDb = els.existingDbSelect.value;
+
+  if (!state.existingDatabases.length) {
+    els.allDatabaseStatsCards.innerHTML = '<article class="snapshot-card">暂无数据库</article>';
+    return;
+  }
+
+  els.allDatabaseStatsCards.innerHTML = state.existingDatabases.map((name) => {
+    const detail = detailsMap.get(name) || { stats: {} };
+    const stats = detail.stats || {};
+    const safeName = escapeHtml(name);
+    const activeTag = detail.active ? '<span class="snapshot-active">当前</span>' : '';
+    const loadedTag = detail.loaded ? '<span class="snapshot-active">已加载</span>' : '';
+    const tag = activeTag || loadedTag;
+    const selectedClass = name === selectedDb ? ' is-selected' : '';
+    return `
+      <article class="snapshot-card${selectedClass}" data-db="${safeName}">
+        <div class="snapshot-head">
+          <span class="snapshot-name">${safeName}</span>
+          ${tag}
+        </div>
+        <div class="snapshot-sections">
+          <section class="snapshot-section">
+            <p class="snapshot-section-title">Triples</p>
+            <p class="snapshot-section-value">${escapeHtml(formatTripleValue(stats))}</p>
+          </section>
+          <div class="snapshot-size-grid">
+            <div class="snapshot-item"><span class="k">索引总大小</span><span class="v">${escapeHtml(formatBytes(detail.index_size_bytes))}</span></div>
+            <div class="snapshot-item"><span class="k">字典总大小</span><span class="v">${escapeHtml(formatBytes(detail.dictionary_size_bytes))}</span></div>
+            <div class="snapshot-item"><span class="k">总占用空间</span><span class="v">${escapeHtml(formatBytes(detail.total_size_bytes))}</span></div>
+          </div>
+        </div>
+      </article>`;
+  }).join('');
 }
 
 function renderLoadSelect() {
+  const previous = els.existingDbSelect.value;
   if (!state.existingDatabases.length) {
     els.existingDbSelect.innerHTML = '<option value="">没有可加载的数据库</option>';
     return;
   }
+
   els.existingDbSelect.innerHTML = state.existingDatabases
-    .map((name) => `<option value="${name}">${name}</option>`)
+    .map((name) => {
+      const safeName = escapeHtml(name);
+      return `<option value="${safeName}">${safeName}</option>`;
+    })
     .join('');
+
+  if (previous && state.existingDatabases.includes(previous))
+    els.existingDbSelect.value = previous;
+  else if (state.activeDatabase && state.existingDatabases.includes(state.activeDatabase))
+    els.existingDbSelect.value = state.activeDatabase;
 }
 
 function applyDashboardData(data) {
@@ -191,11 +239,9 @@ function applyDashboardData(data) {
     : '未激活数据库';
 
   setActiveDatabaseStats(state.activeStats);
-  renderDatabaseStatsCards();
   renderLoadSelect();
-
-  if (els.runQueryBtn.textContent !== '查询中...')
-    els.runQueryBtn.disabled = state.createInProgress || !state.activeDatabase;
+  renderDatabaseStatsCards();
+  syncButtonStates();
 }
 
 async function refreshDashboard(silent = false, force = false) {
@@ -213,6 +259,8 @@ async function refreshDashboard(silent = false, force = false) {
 }
 
 function resetResultPanel() {
+  state.lastQueryData = null;
+  els.copyCsvBtn.disabled = true;
   els.metricElapsed.textContent = '-';
   els.metricRows.textContent = '-';
   els.metricCols.textContent = '-';
@@ -225,6 +273,7 @@ function resetResultPanel() {
 }
 
 function renderQueryResult(data) {
+  state.lastQueryData = data;
   const vars = data.head?.vars || [];
   const rows = data.results?.bindings || [];
   const metrics = data.metrics || {};
@@ -240,43 +289,72 @@ function renderQueryResult(data) {
   els.metricCols.textContent = formatNumber(queryStats.column_count ?? vars.length);
   els.metricDensity.textContent = `${Number(queryStats.non_empty_ratio_percent || 0).toFixed(2)}%`;
 
-  const visibleLimit = 1000;
-  const shownRows = rows.slice(0, visibleLimit);
   const truncationText = truncated ? `（已截断至 ${formatNumber(truncatedLimit)} 行）` : '';
+  const timingParts = [
+    `执行 ${formatMs(metrics.execute_ms)} ms`,
+    `遍历 ${formatMs(metrics.build_group_ms)} ms`,
+    `生成结果 ${formatMs(metrics.gen_result_ms)} ms`
+  ].join(' · ');
   els.resultMeta.textContent =
-    `总行数 ${formatNumber(totalRows)}${truncationText}，展示 ${formatNumber(shownRows.length)} 行，` +
-    `结果单元格 ${formatNumber(queryStats.cell_count || returnedRows * vars.length)}，` +
-    `平均值长度 ${Number(queryStats.avg_value_chars || 0).toFixed(2)}`;
+    `总行数 ${formatNumber(totalRows)}${truncationText}，展示 ${formatNumber(rows.length)} 行，` +
+    `单元格 ${formatNumber(queryStats.cell_count || returnedRows * vars.length)}，` +
+    `平均长度 ${Number(queryStats.avg_value_chars || 0).toFixed(2)} ｜ ${timingParts}`;
 
-  els.resultTableHead.innerHTML = `<tr>${vars.map((v) => `<th>${v}</th>`).join('')}</tr>`;
-  els.resultTableBody.innerHTML = shownRows
-    .map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(String(cell))}</td>`).join('')}</tr>`)
-    .join('');
+  els.resultTableHead.innerHTML = `<tr>${vars.map((v) => `<th>${escapeHtml(v)}</th>`).join('')}</tr>`;
+  if (rows.length) {
+    els.resultTableBody.innerHTML = rows
+      .map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`)
+      .join('');
+  } else {
+    const colspan = Math.max(1, vars.length);
+    els.resultTableBody.innerHTML = `<tr><td colspan="${colspan}">无结果</td></tr>`;
+  }
 
-  if (!shownRows.length)
-    els.resultTableBody.innerHTML = '<tr><td>无结果</td></tr>';
-
+  els.copyCsvBtn.disabled = !rows.length;
   els.rawJson.textContent = JSON.stringify(data, null, 2);
 }
 
-function escapeHtml(str) {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function escapeCsvCell(value) {
+  const str = String(value ?? '');
+  if (/[",\r\n]/.test(str))
+    return `"${str.replace(/"/g, '""')}"`;
+  return str;
+}
+
+async function copyResultsAsCsv() {
+  const data = state.lastQueryData;
+  const vars = data?.head?.vars || [];
+  const rows = data?.results?.bindings || [];
+  if (!rows.length)
+    return;
+
+  const lines = [
+    vars.map(escapeCsvCell).join(','),
+    ...rows.map((row) => row.map(escapeCsvCell).join(','))
+  ];
+
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    showToast(`已复制 ${formatNumber(rows.length)} 行 CSV`);
+  } catch {
+    showToast('当前环境不支持剪贴板写入', true);
+  }
 }
 
 function isNtFilename(filename) {
   return /\.nt$/i.test(String(filename || '').trim());
 }
 
-function assertNotCreating() {
-  if (!state.createInProgress)
-    return true;
-  showToast('创建进行中，请等待完成或取消', true);
-  return false;
+function assertNotBusy() {
+  if (state.createInProgress) {
+    showToast('创建进行中，请等待完成或取消', true);
+    return false;
+  }
+  if (state.actionInProgress) {
+    showToast('有操作正在进行，请稍候', true);
+    return false;
+  }
+  return true;
 }
 
 function openProgressModal(title) {
@@ -300,18 +378,7 @@ function updateProgress(percent, text) {
 function setUiLocked(locked) {
   state.createInProgress = locked;
   document.body.classList.toggle('ui-locked', locked);
-
-  els.refreshAllBtn.disabled = locked;
-  els.createDbName.disabled = locked;
-  els.createFileInput.disabled = locked;
-  els.chooseFileBtn.disabled = locked;
-  els.createSubmitBtn.disabled = locked;
-  els.existingDbSelect.disabled = locked;
-  els.loadSubmitBtn.disabled = locked;
-  els.deleteDbBtn.disabled = locked;
-  els.queryInput.disabled = locked;
-  els.runQueryBtn.disabled = locked || !state.activeDatabase;
-  els.cancelCreateBtn.disabled = !locked;
+  syncButtonStates();
 }
 
 function stopCreateProgressPolling() {
@@ -351,48 +418,31 @@ function ensureNotAborted(signal) {
     throw new DOMException('Aborted', 'AbortError');
 }
 
-async function* fileBatchesByLines(file, linesPerBatch, signal) {
-  const reader = file.stream().getReader();
-  const decoder = new TextDecoder();
-
-  let buffer = '';
-  let batchText = '';
-  let batchLines = 0;
-
-  while (true) {
+// Split large .nt files on newline boundaries in O(N) without repeated string slicing.
+async function* fileChunksByNewline(file, targetBytes, signal) {
+  let offset = 0;
+  while (offset < file.size) {
     ensureNotAborted(signal);
-    const { value, done } = await reader.read();
-    if (done)
+    const rawEnd = Math.min(file.size, offset + targetBytes);
+    if (rawEnd >= file.size) {
+      yield file.slice(offset, file.size, 'text/plain');
       break;
-
-    buffer += decoder.decode(value, { stream: true });
-
-    let idx = buffer.indexOf('\n');
-    while (idx !== -1) {
-      const oneLine = buffer.slice(0, idx + 1);
-      buffer = buffer.slice(idx + 1);
-
-      batchText += oneLine;
-      batchLines += 1;
-
-      if (batchLines >= linesPerBatch) {
-        yield batchText;
-        batchText = '';
-        batchLines = 0;
-      }
-
-      idx = buffer.indexOf('\n');
     }
-  }
 
-  buffer += decoder.decode();
-  if (buffer.length > 0) {
-    batchText += buffer;
-    batchLines += 1;
-  }
+    // Scan backwards from rawEnd within a small tail window to split cleanly on '\n'.
+    const tailWindow = Math.min(64 * 1024, rawEnd - offset);
+    const tailBytes = new Uint8Array(await file.slice(rawEnd - tailWindow, rawEnd).arrayBuffer());
+    let cutOffset = rawEnd;
+    for (let i = tailBytes.length - 1; i >= 0; i -= 1) {
+      if (tailBytes[i] === 0x0a) {
+        cutOffset = rawEnd - tailWindow + i + 1;
+        break;
+      }
+    }
 
-  if (batchLines > 0)
-    yield batchText;
+    yield file.slice(offset, cutOffset, 'text/plain');
+    offset = cutOffset;
+  }
 }
 
 async function uploadNtFileInBatches(database, file, controller) {
@@ -401,18 +451,12 @@ async function uploadNtFileInBatches(database, file, controller) {
   if (file.size <= 0)
     throw new Error('上传文件为空，无法创建数据库');
 
-  const splitByLines = file.size > LARGE_FILE_THRESHOLD_BYTES;
-  const uploadModeText = splitByLines
-    ? '文件大于 1GB，按每 10 万行分批上传...'
-    : '文件不超过 1GB，单批上传...';
-  updateProgress(2, uploadModeText);
+  const splitInChunks = file.size > LARGE_FILE_THRESHOLD_BYTES;
+  updateProgress(2, splitInChunks ? '文件大于 1GB，按 16MB 分块上传...' : '文件不超过 1GB，单批上传...');
 
   const init = await api('/apex/databases/upload/init', {
     method: 'POST',
-    body: JSON.stringify({
-      database,
-      filename: file.name
-    }),
+    body: JSON.stringify({ database, filename: file.name }),
     signal: controller.signal
   });
 
@@ -421,11 +465,10 @@ async function uploadNtFileInBatches(database, file, controller) {
 
   let uploadedBytes = 0;
   let batchCount = 0;
-  if (splitByLines) {
-    for await (const batchText of fileBatchesByLines(file, LINES_PER_BATCH, controller.signal)) {
+  if (splitInChunks) {
+    for await (const chunkBlob of fileChunksByNewline(file, CHUNK_TARGET_BYTES, controller.signal)) {
       ensureNotAborted(controller.signal);
 
-      const chunkBlob = new Blob([batchText], { type: 'text/plain' });
       const form = new FormData();
       form.append('upload_id', uploadId);
       form.append('chunk_index', String(batchCount));
@@ -441,7 +484,7 @@ async function uploadNtFileInBatches(database, file, controller) {
       batchCount += 1;
       const ratio = Math.min(1, uploadedBytes / file.size);
       const progress = UPLOAD_PROGRESS_START + ((UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START) * ratio);
-      updateProgress(progress, `正在上传第 ${batchCount} 批（每批 10 万行）`);
+      updateProgress(progress, `正在上传第 ${batchCount} 批（${formatBytes(uploadedBytes)} / ${formatBytes(file.size)}）`);
     }
   } else {
     const form = new FormData();
@@ -454,19 +497,11 @@ async function uploadNtFileInBatches(database, file, controller) {
       body: form,
       signal: controller.signal
     });
-    uploadedBytes = file.size;
     batchCount = 1;
     updateProgress(UPLOAD_PROGRESS_END, '单批上传完成');
   }
 
-  if (batchCount <= 0)
-    throw new Error('上传文件为空，无法创建数据库');
-
-  return {
-    uploadId,
-    totalBatches: batchCount,
-    splitByLines
-  };
+  return { uploadId, totalBatches: batchCount, splitInChunks };
 }
 
 function isCancelLikeError(error) {
@@ -477,41 +512,35 @@ function isCancelLikeError(error) {
 }
 
 async function cancelCreateTask() {
-  if (!state.createTask)
-    return;
-
-  if (state.createTask.cancelRequested)
+  if (!state.createTask || state.createTask.cancelRequested)
     return;
 
   state.createTask.cancelRequested = true;
   els.cancelCreateBtn.disabled = true;
   updateProgress(Number(els.progressPercentText.textContent.replace('%', '')) || 5, '正在提交取消请求...');
 
-  if (state.createTask.phase === 'uploading') {
+  if (state.createTask.phase === 'uploading')
     state.createTask.uploadController?.abort();
-  }
 
   try {
     await api('/apex/databases/create/cancel', {
       method: 'POST',
-      body: JSON.stringify({
-        upload_id: state.createTask.uploadId || ''
-      })
+      body: JSON.stringify({ upload_id: state.createTask.uploadId || '' })
     });
   } catch {
     // Ignore cancel API errors.
   }
 
-  if (state.createTask.phase === 'uploading')
-    showToast('已取消上传与创建');
-  else
-    showToast('已提交取消请求，等待当前步骤完成');
+  showToast(
+    state.createTask.phase === 'uploading'
+      ? '已取消上传与创建'
+      : '已提交取消请求，等待当前步骤完成'
+  );
 }
 
 async function createDatabase(event) {
   event.preventDefault();
-
-  if (state.createInProgress)
+  if (!assertNotBusy())
     return;
 
   const database = els.createDbName.value.trim();
@@ -521,8 +550,12 @@ async function createDatabase(event) {
     showToast('请填写数据库名', true);
     return;
   }
+  if (!DB_NAME_PATTERN.test(database) || database.includes('..')) {
+    showToast('数据库名仅允许字母、数字、下划线、连字符和点，且不能以点开头或包含 ..', true);
+    return;
+  }
   if (!file) {
-    showToast('请先上传数据文件', true);
+    showToast('请先选择数据文件', true);
     return;
   }
   if (!isNtFilename(file.name)) {
@@ -548,12 +581,11 @@ async function createDatabase(event) {
 
   try {
     const uploadInfo = await uploadNtFileInBatches(database, file, uploadController);
-
     if (state.createTask.cancelRequested)
       throw new DOMException('Aborted', 'AbortError');
 
     state.createTask.phase = 'creating';
-    const uploadSummary = uploadInfo.splitByLines
+    const uploadSummary = uploadInfo.splitInChunks
       ? `上传完成，共 ${formatNumber(uploadInfo.totalBatches)} 批，开始创建数据库...`
       : '上传完成，开始创建数据库...';
     updateProgress(58, uploadSummary);
@@ -561,17 +593,13 @@ async function createDatabase(event) {
 
     const data = await api('/apex/databases/create', {
       method: 'POST',
-      body: JSON.stringify({
-        database,
-        upload_id: uploadInfo.uploadId
-      })
+      body: JSON.stringify({ database, upload_id: uploadInfo.uploadId })
     });
 
     updateProgress(100, '数据库创建完成');
     showToast(data.message || '数据库创建成功');
     els.createFileInput.value = '';
     els.selectedFileName.textContent = '未选择文件';
-    await refreshDashboard(true, true);
   } catch (error) {
     if (isCancelLikeError(error) || state.createTask.cancelRequested)
       showToast('创建已取消');
@@ -586,17 +614,17 @@ async function createDatabase(event) {
   }
 }
 
-async function loadDatabase(event) {
-  event.preventDefault();
-  if (!assertNotCreating())
+async function loadDatabaseByName(database) {
+  if (!assertNotBusy())
     return;
-
-  const database = els.existingDbSelect.value;
   if (!database) {
     showToast('没有可加载数据库', true);
     return;
   }
 
+  state.actionInProgress = true;
+  els.loadSubmitBtn.textContent = '加载中...';
+  syncButtonStates();
   try {
     const data = await api('/apex/databases/load', {
       method: 'POST',
@@ -606,11 +634,20 @@ async function loadDatabase(event) {
     await refreshDashboard(true);
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    state.actionInProgress = false;
+    els.loadSubmitBtn.textContent = '加载并切换';
+    syncButtonStates();
   }
 }
 
+async function loadDatabase(event) {
+  event.preventDefault();
+  await loadDatabaseByName(els.existingDbSelect.value);
+}
+
 async function deleteDatabase() {
-  if (!assertNotCreating())
+  if (!assertNotBusy())
     return;
 
   const database = els.existingDbSelect.value;
@@ -623,6 +660,9 @@ async function deleteDatabase() {
   if (!confirmed)
     return;
 
+  state.actionInProgress = true;
+  els.deleteDbBtn.textContent = '删除中...';
+  syncButtonStates();
   try {
     const data = await api('/apex/databases/delete', {
       method: 'POST',
@@ -634,11 +674,15 @@ async function deleteDatabase() {
     await refreshDashboard(true, true);
   } catch (error) {
     showToast(error.message, true);
+  } finally {
+    state.actionInProgress = false;
+    els.deleteDbBtn.textContent = '删除数据库';
+    syncButtonStates();
   }
 }
 
 async function runQuery() {
-  if (!assertNotCreating())
+  if (!assertNotBusy())
     return;
 
   const query = els.queryInput.value.trim();
@@ -647,24 +691,23 @@ async function runQuery() {
     return;
   }
 
-  const payload = { query };
-
   els.runQueryBtn.disabled = true;
   els.runQueryBtn.textContent = '查询中...';
 
   try {
     const data = await api('/apex/query', {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: JSON.stringify({ query })
     });
     renderQueryResult(data);
-    await refreshDashboard(true);
+    if (data.database_stats)
+      setActiveDatabaseStats(data.database_stats);
     showToast(`查询完成，共 ${formatNumber(data.results?.count || 0)} 行`);
   } catch (error) {
     showToast(error.message, true);
   } finally {
     els.runQueryBtn.textContent = '运行查询';
-    els.runQueryBtn.disabled = state.createInProgress || !state.activeDatabase;
+    syncButtonStates();
   }
 }
 
@@ -674,7 +717,7 @@ function bindEvents() {
   els.cancelCreateBtn.addEventListener('click', cancelCreateTask);
 
   els.chooseFileBtn.addEventListener('click', () => {
-    if (!assertNotCreating())
+    if (!assertNotBusy())
       return;
     els.createFileInput.click();
   });
@@ -686,17 +729,55 @@ function bindEvents() {
       els.createFileInput.value = '';
       file = null;
     }
-    els.selectedFileName.textContent = file ? file.name : '未选择文件';
+    els.selectedFileName.textContent = file
+      ? `${file.name} (${formatBytes(file.size)})`
+      : '未选择文件';
+  });
+
+  els.existingDbSelect.addEventListener('change', () => renderDatabaseStatsCards());
+  els.allDatabaseStatsCards.addEventListener('click', (event) => {
+    const card = event.target.closest('.snapshot-card[data-db]');
+    if (!card || !assertNotBusy())
+      return;
+    const db = card.dataset.db;
+    if (db && state.existingDatabases.includes(db)) {
+      els.existingDbSelect.value = db;
+      renderDatabaseStatsCards();
+    }
+  });
+  els.allDatabaseStatsCards.addEventListener('dblclick', (event) => {
+    const card = event.target.closest('.snapshot-card[data-db]');
+    if (!card || !assertNotBusy())
+      return;
+    const db = card.dataset.db;
+    if (db && state.existingDatabases.includes(db)) {
+      els.existingDbSelect.value = db;
+      loadDatabaseByName(db);
+    }
   });
 
   els.loadForm.addEventListener('submit', loadDatabase);
   els.deleteDbBtn.addEventListener('click', deleteDatabase);
   els.runQueryBtn.addEventListener('click', runQuery);
+  els.clearQueryBtn.addEventListener('click', () => {
+    els.queryInput.value = '';
+    els.queryInput.focus();
+  });
+  els.copyCsvBtn.addEventListener('click', copyResultsAsCsv);
+
+  els.queryInput.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      if (!els.runQueryBtn.disabled)
+        runQuery();
+    }
+  });
 }
 
 function init() {
   bindEvents();
   resetResultPanel();
+  syncButtonStates();
   refreshDashboard(true);
 }
 

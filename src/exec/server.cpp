@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -29,23 +31,26 @@
 namespace fs = std::filesystem;
 
 namespace {
-constexpr std::string_view kDbArchiveDir = "./DB_DATA_ARCHIVE";
+constexpr std::string_view kDefaultDbArchiveDir = "./DB_DATA_ARCHIVE";
 constexpr std::string_view kUiDir = "./src/exec/web";
 constexpr std::string_view kDefaultHost = "0.0.0.0";
-constexpr int kDefaultPort = 8080;
+constexpr uint kDefaultPort = 8080;
 constexpr uint kDefaultQueryThreads = 32;
 constexpr uint kDefaultMaxUploadMB = 20480;  // 20GB
 constexpr uint64_t kNtValidationSampleLines = 100000;
-constexpr uint64_t kMaxQueryResultRows = 1000;
+constexpr uint64_t kDefaultMaxQueryResultRows = 1000;
+constexpr uint64_t kHardMaxQueryResultRows = 10000;
 constexpr std::string_view kServerHelpInfo =
     "Usage: apex server [OPTIONS]\n"
     "\n"
     "Options:\n"
-    "  --host <HOST>            Bind host (default: 0.0.0.0).\n"
-    "  --port <PORT>            Bind port (default: 8080).\n"
-    "  --threads <NUM>          Query threads for API requests (default: 32).\n"
-    "  --max-upload-mb <NUM>    Max upload payload in MB (default: 20480).\n"
-    "  -h, --help               Show this help message and exit.\n";
+    "  --host <HOST>           Bind host (default: 0.0.0.0).\n"
+    "  --port <PORT>           Bind port (default: 8080).\n"
+    "  -t, --threads <NUM>     Query threads for API requests (default: 32).\n"
+    "  --data-dir <DIR>        Database archive directory (default: ./DB_DATA_ARCHIVE).\n"
+    "  -d, --database <NAME>   Optional database to load at startup.\n"
+    "  --max-upload-mb <NUM>   Max upload payload in MB (default: 20480).\n"
+    "  -h, --help              Show this help message and exit.\n";
 
 struct DatabaseStats {
     uint64_t subject_count = 0;
@@ -68,6 +73,15 @@ struct ActiveDatabaseSnapshot {
     std::string name;
     std::shared_ptr<IndexRetriever> index;
     DatabaseStats stats;
+};
+
+struct ServerConfig {
+    std::string host = std::string(kDefaultHost);
+    int port = static_cast<int>(kDefaultPort);
+    uint max_threads = kDefaultQueryThreads;
+    uint max_upload_mb = kDefaultMaxUploadMB;
+    fs::path data_dir = fs::path(kDefaultDbArchiveDir);
+    std::string initial_database;
 };
 
 fs::path ResolveUiDir() {
@@ -97,28 +111,103 @@ fs::path ResolveUiDir() {
     return fs::absolute(candidates.front());
 }
 
-std::string GetArgValue(int argc, char** argv, const std::string& key, const std::string& default_value) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (argv[i] == key)
-            return argv[i + 1];
+bool ParseUInt64(const std::string& value, uint64_t* out) {
+    if (out == nullptr || value.empty() || value.front() == '-')
+        return false;
+    try {
+        size_t parsed = 0;
+        const uint64_t v = std::stoull(value, &parsed, 10);
+        if (parsed != value.size())
+            return false;
+        *out = v;
+        return true;
+    } catch (...) {
+        return false;
     }
-    return default_value;
 }
 
-uint GetArgUInt(int argc, char** argv, const std::string& key, uint default_value) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (argv[i] == key)
-            return static_cast<uint>(std::stoul(argv[i + 1]));
-    }
-    return default_value;
+bool ParseUIntRange(const std::string& raw, uint min_val, uint max_val, uint& out) {
+    uint64_t val = 0;
+    if (!ParseUInt64(raw, &val) || val < min_val || val > max_val)
+        return false;
+    out = static_cast<uint>(val);
+    return true;
 }
 
-bool HasArg(int argc, char** argv, const std::string& key) {
+bool ParseServerArgs(int argc, char** argv, ServerConfig& cfg, bool& show_help, std::string& err) {
+    show_help = false;
+    auto consume_value = [&](int& i, const std::string& flag, std::string& val) -> bool {
+        if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            err = "argument " + flag + ": expected one argument";
+            return false;
+        }
+        val = argv[++i];
+        return true;
+    };
+
     for (int i = 1; i < argc; ++i) {
-        if (argv[i] == key)
+        const std::string flag = argv[i];
+        if (flag == "-h" || flag == "--help") {
+            show_help = true;
             return true;
+        }
+        std::string raw;
+        if (flag == "--host") {
+            if (!consume_value(i, flag, cfg.host))
+                return false;
+        } else if (flag == "--port") {
+            uint p = 0;
+            if (!consume_value(i, flag, raw) || !ParseUIntRange(raw, 1, 65535, p)) {
+                err = "invalid port: " + raw;
+                return false;
+            }
+            cfg.port = static_cast<int>(p);
+        } else if (flag == "-t" || flag == "--threads") {
+            if (!consume_value(i, flag, raw) || !ParseUIntRange(raw, 1, 65535, cfg.max_threads)) {
+                err = "invalid thread count: " + raw;
+                return false;
+            }
+        } else if (flag == "--data-dir") {
+            if (!consume_value(i, flag, raw))
+                return false;
+            cfg.data_dir = fs::path(raw);
+        } else if (flag == "-d" || flag == "--database") {
+            if (!consume_value(i, flag, cfg.initial_database))
+                return false;
+        } else if (flag == "--max-upload-mb") {
+            if (!consume_value(i, flag, raw) || !ParseUIntRange(raw, 1, 1048576, cfg.max_upload_mb)) {
+                err = "invalid --max-upload-mb value: " + raw;
+                return false;
+            }
+        } else {
+            err = "unrecognized argument: " + flag;
+            return false;
+        }
     }
-    return false;
+    return true;
+}
+
+bool IsValidDatabaseName(const std::string& name, std::string& err) {
+    if (name.empty()) {
+        err = "Database name is required.";
+        return false;
+    }
+    if (name.size() > 128) {
+        err = "Database name is too long (max 128 characters).";
+        return false;
+    }
+    if (name.front() == '.' || name.find("..") != std::string::npos) {
+        err = "Database name cannot start with '.' or contain '..'.";
+        return false;
+    }
+    for (char ch : name) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (!std::isalnum(uch) && ch != '_' && ch != '-' && ch != '.') {
+            err = "Database name may only contain letters, digits, '_', '-', and '.'.";
+            return false;
+        }
+    }
+    return true;
 }
 
 void SetCorsHeaders(httplib::Response& res) {
@@ -127,19 +216,29 @@ void SetCorsHeaders(httplib::Response& res) {
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
 }
 
-void WriteError(httplib::Response& res, int status, const std::string& message) {
+template <typename Fn>
+void WriteJson(httplib::Response& res,
+               int status,
+               Fn&& body_fn,
+               const char* content_type = "application/json;charset=utf-8") {
     rapidjson::StringBuffer buf;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
     writer.StartObject();
-    writer.Key("ok");
-    writer.Bool(false);
-    writer.Key("message");
-    writer.String(message.c_str());
+    body_fn(writer);
     writer.EndObject();
 
     res.status = status;
     SetCorsHeaders(res);
-    res.set_content(buf.GetString(), "application/json;charset=utf-8");
+    res.set_content(buf.GetString(), content_type);
+}
+
+void WriteError(httplib::Response& res, int status, const std::string& message) {
+    WriteJson(res, status, [&](auto& writer) {
+        writer.Key("ok");
+        writer.Bool(false);
+        writer.Key("message");
+        writer.String(message.c_str());
+    });
 }
 
 bool ParseJsonObject(const httplib::Request& req, rapidjson::Document& doc, std::string& err) {
@@ -173,6 +272,44 @@ std::string ReadStringField(const httplib::Request& req,
     return {};
 }
 
+uint64_t ReadUInt64Field(const httplib::Request& req,
+                         const rapidjson::Document* doc,
+                         std::initializer_list<const char*> keys,
+                         uint64_t default_value) {
+    for (const auto* key : keys) {
+        if (req.has_param(key)) {
+            uint64_t v = 0;
+            if (ParseUInt64(req.get_param_value(key), &v))
+                return v;
+        }
+    }
+    if (doc != nullptr) {
+        for (const auto* key : keys) {
+            if (!doc->HasMember(key))
+                continue;
+            const auto& member = (*doc)[key];
+            if (member.IsUint64())
+                return member.GetUint64();
+            if (member.IsString()) {
+                uint64_t v = 0;
+                if (ParseUInt64(member.GetString(), &v))
+                    return v;
+            }
+        }
+    }
+    return default_value;
+}
+
+std::shared_ptr<IndexRetriever> MakeManagedIndex(const std::string& db_path) {
+    // Close mmap resources only when the last in-flight query drops its reference.
+    return std::shared_ptr<IndexRetriever>(new IndexRetriever(db_path, true), [](IndexRetriever* ptr) {
+        if (ptr) {
+            ptr->Close();
+            delete ptr;
+        }
+    });
+}
+
 DatabaseStats BuildDatabaseStats(const std::shared_ptr<IndexRetriever>& index) {
     DatabaseStats stats;
     stats.subject_count = index->subject_cnt();
@@ -185,12 +322,13 @@ DatabaseStats BuildDatabaseStats(const std::shared_ptr<IndexRetriever>& index) {
     return stats;
 }
 
-bool ReadDatabaseStatsFromMetadata(const std::string& db_name, DatabaseStats* out_stats) {
+bool ReadDatabaseStatsFromMetadata(const fs::path& db_path, DatabaseStats* out_stats) {
     if (out_stats == nullptr)
         return false;
 
-    const fs::path metadata_path = fs::path(kDbArchiveDir) / db_name / "dictionary" / "menagement_data";
-    if (!fs::exists(metadata_path))
+    const fs::path metadata_path = db_path / "dictionary" / "menagement_data";
+    std::error_code ec;
+    if (!fs::exists(metadata_path, ec))
         return false;
 
     std::ifstream in(metadata_path, std::ios::binary | std::ios::ate);
@@ -228,8 +366,7 @@ uint64_t DirectorySizeBytes(const fs::path& root) {
         return 0;
 
     uint64_t total = 0;
-    fs::recursive_directory_iterator it(
-        root, fs::directory_options::skip_permission_denied, ec);
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
     fs::recursive_directory_iterator end;
     while (!ec && it != end) {
         std::error_code file_ec;
@@ -243,8 +380,7 @@ uint64_t DirectorySizeBytes(const fs::path& root) {
     return total;
 }
 
-DatabaseDiskUsage ReadDatabaseDiskUsage(const std::string& db_name) {
-    const fs::path db_path = fs::path(kDbArchiveDir) / db_name;
+DatabaseDiskUsage ReadDatabaseDiskUsage(const fs::path& db_path) {
     DatabaseDiskUsage usage;
     usage.index_size_bytes = DirectorySizeBytes(db_path / "index");
     usage.dictionary_size_bytes = DirectorySizeBytes(db_path / "dictionary");
@@ -266,45 +402,6 @@ std::string SanitizeFilename(const std::string& filename) {
             out.push_back('_');
     }
     return out;
-}
-
-bool SaveUploadedDataFile(const std::string& db_name,
-                          const httplib::FormData& form_data,
-                          std::string& saved_path,
-                          std::string& err) {
-    if (form_data.content.empty()) {
-        err = "Uploaded file is empty.";
-        return false;
-    }
-
-    const fs::path upload_dir = fs::path(kDbArchiveDir) / ".uploads";
-    std::error_code ec;
-    fs::create_directories(upload_dir, ec);
-    if (ec) {
-        err = "Failed to create upload temp directory: " + upload_dir.string();
-        return false;
-    }
-
-    const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                           .count();
-    const std::string safe_name = SanitizeFilename(form_data.filename);
-    const fs::path temp_path = upload_dir / (db_name + "_" + std::to_string(stamp) + "_" + safe_name);
-
-    std::ofstream out(temp_path, std::ios::binary);
-    if (!out.is_open()) {
-        err = "Failed to open temp file for upload.";
-        return false;
-    }
-    out.write(form_data.content.data(), static_cast<std::streamsize>(form_data.content.size()));
-    if (!out) {
-        err = "Failed to write uploaded file.";
-        return false;
-    }
-    out.close();
-
-    saved_path = temp_path.string();
-    return true;
 }
 
 std::string ToLower(std::string value) {
@@ -332,19 +429,46 @@ bool HasNtExtension(const std::string& filename) {
     return ToLower(fs::path(filename).extension().string()) == ".nt";
 }
 
-bool ParseUInt64(const std::string& value, uint64_t* out) {
-    if (out == nullptr || value.empty())
-        return false;
-    try {
-        size_t parsed = 0;
-        const uint64_t v = std::stoull(value, &parsed, 10);
-        if (parsed != value.size())
-            return false;
-        *out = v;
-        return true;
-    } catch (...) {
+bool SaveUploadedDataFile(const fs::path& data_dir,
+                          const std::string& db_name,
+                          const httplib::FormData& form_data,
+                          std::string& saved_path,
+                          std::string& err) {
+    if (form_data.content.empty()) {
+        err = "Uploaded file is empty.";
         return false;
     }
+
+    const fs::path upload_dir = data_dir / ".uploads";
+    std::error_code ec;
+    fs::create_directories(upload_dir, ec);
+    if (ec) {
+        err = "Failed to create upload temp directory: " + upload_dir.string();
+        return false;
+    }
+
+    static std::atomic<uint64_t> seq{0};
+    const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const std::string safe_name = SanitizeFilename(form_data.filename);
+    const fs::path temp_path =
+        upload_dir / (SanitizeFilename(db_name) + "_" + std::to_string(stamp) + "_" + std::to_string(++seq) + "_" + safe_name);
+
+    std::ofstream out(temp_path, std::ios::binary);
+    if (!out.is_open()) {
+        err = "Failed to open temp file for upload.";
+        return false;
+    }
+    out.write(form_data.content.data(), static_cast<std::streamsize>(form_data.content.size()));
+    if (!out) {
+        err = "Failed to write uploaded file.";
+        return false;
+    }
+    out.close();
+
+    saved_path = temp_path.string();
+    return true;
 }
 
 bool ValidateNtFile(const std::string& file_path, std::string& err, uint64_t* out_checked_lines = nullptr) {
@@ -366,13 +490,10 @@ bool ValidateNtFile(const std::string& file_path, std::string& err, uint64_t* ou
     while (std::getline(fin, line)) {
         ++line_no;
         std::string trimmed = Trim(line);
-        if (trimmed.empty())
-            continue;
-        if (trimmed.front() == '#')
+        if (trimmed.empty() || trimmed.front() == '#')
             continue;
 
         ++checked_lines;
-
         if (trimmed.back() != '.') {
             err = "File is not valid .nt format. Line " + std::to_string(line_no) + " must end with '.'.";
             return false;
@@ -389,11 +510,6 @@ bool ValidateNtFile(const std::string& file_path, std::string& err, uint64_t* ou
         std::string object_and_dot;
         std::getline(iss, object_and_dot);
         object_and_dot = Trim(object_and_dot);
-        if (object_and_dot.empty()) {
-            err = "File is not valid .nt format. Line " + std::to_string(line_no) + " is missing object.";
-            return false;
-        }
-
         while (!object_and_dot.empty() && object_and_dot.back() == '.')
             object_and_dot.pop_back();
         object_and_dot = Trim(object_and_dot);
@@ -419,33 +535,40 @@ bool ValidateNtFile(const std::string& file_path, std::string& err, uint64_t* ou
 
 class UploadRegistry {
    public:
+    explicit UploadRegistry(fs::path data_dir) : upload_dir_(std::move(data_dir) / ".uploads") {}
+
+    ~UploadRegistry() {
+        std::scoped_lock lock(mu_);
+        for (const auto& [_, session] : sessions_) {
+            std::error_code ec;
+            fs::remove(session.temp_file_path, ec);
+        }
+        sessions_.clear();
+    }
+
     bool InitSession(const std::string& db_name,
                      const std::string& filename,
                      std::string& upload_id,
                      std::string& err) {
-        if (db_name.empty()) {
-            err = "Database name is required.";
+        if (!IsValidDatabaseName(db_name, err))
             return false;
-        }
         if (!HasNtExtension(filename)) {
             err = "Only .nt files can be uploaded.";
             return false;
         }
 
-        const fs::path upload_dir = fs::path(kDbArchiveDir) / ".uploads";
         std::error_code ec;
-        fs::create_directories(upload_dir, ec);
+        fs::create_directories(upload_dir_, ec);
         if (ec) {
-            err = "Failed to create upload temp directory: " + upload_dir.string();
+            err = "Failed to create upload temp directory: " + upload_dir_.string();
             return false;
         }
 
         const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-        const std::string safe_name = SanitizeFilename(db_name);
-        upload_id = safe_name + "_" + std::to_string(stamp);
-        const fs::path temp_path = upload_dir / (upload_id + ".nt");
+        upload_id = SanitizeFilename(db_name) + "_" + std::to_string(stamp) + "_" + std::to_string(++seq_);
+        const fs::path temp_path = upload_dir_ / (upload_id + ".nt");
 
         std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) {
@@ -547,6 +670,8 @@ class UploadRegistry {
         uint64_t received_bytes = 0;
     };
 
+    fs::path upload_dir_;
+    std::atomic<uint64_t> seq_{0};
     mutable std::mutex mu_;
     std::unordered_map<std::string, UploadSession> sessions_;
 };
@@ -584,7 +709,7 @@ class CreateProgressTracker {
         std::scoped_lock lock(mu_);
         if (!state_.running)
             return;
-        state_.progress_percent = std::max(0, std::min(99, progress_percent));
+        state_.progress_percent = std::clamp(progress_percent, 0, 99);
         state_.step = step;
         state_.message = message;
     }
@@ -675,18 +800,31 @@ void WriteDatabaseList(Writer& writer, const std::vector<std::string>& names) {
 
 class DatabaseManager {
    public:
+    explicit DatabaseManager(fs::path data_dir) : data_dir_(std::move(data_dir)) {}
+
+    const fs::path& DataDir() const { return data_dir_; }
+
+    std::shared_lock<std::shared_mutex> LockForQuery() const {
+        return std::shared_lock<std::shared_mutex>(lifecycle_mu_);
+    }
+
     std::vector<std::string> ExistingDatabases() const {
         std::vector<std::string> dbs;
-        const fs::path root(kDbArchiveDir);
-        if (!fs::exists(root) || !fs::is_directory(root))
+        std::error_code ec;
+        if (!fs::exists(data_dir_, ec) || !fs::is_directory(data_dir_, ec))
             return dbs;
 
-        for (const auto& entry : fs::directory_iterator(root)) {
+        for (const auto& entry : fs::directory_iterator(data_dir_, ec)) {
+            if (ec)
+                break;
             if (!entry.is_directory())
+                continue;
+            const std::string name = entry.path().filename().string();
+            if (name.empty() || name.front() == '.')
                 continue;
             const fs::path db_path = entry.path();
             if (fs::exists(db_path / "index") && fs::exists(db_path / "dictionary"))
-                dbs.push_back(db_path.filename().string());
+                dbs.push_back(name);
         }
         std::sort(dbs.begin(), dbs.end());
         return dbs;
@@ -706,22 +844,31 @@ class DatabaseManager {
         return {{active_name_, active_stats_}};
     }
 
-    std::vector<std::pair<std::string, DatabaseStats>> ExistingDatabaseDetails() const {
-        std::vector<std::pair<std::string, DatabaseStats>> details;
+    struct ExistingDatabaseEntry {
+        std::string name;
+        DatabaseStats stats;
+        DatabaseDiskUsage disk;
+    };
+
+    std::vector<ExistingDatabaseEntry> ExistingDatabaseEntries() const {
         const auto names = ExistingDatabases();
-        details.reserve(names.size());
+        std::vector<ExistingDatabaseEntry> entries;
+        entries.reserve(names.size());
         for (const auto& name : names) {
-            DatabaseStats stats;
-            ReadDatabaseStatsFromMetadata(name, &stats);
-            details.push_back({name, stats});
+            const fs::path db_path = DbPath(name);
+            ExistingDatabaseEntry entry;
+            entry.name = name;
+            ReadDatabaseStatsFromMetadata(db_path, &entry.stats);
+            entry.disk = ReadDatabaseDiskUsage(db_path);
+            entries.push_back(std::move(entry));
         }
-        return details;
+        return entries;
     }
 
     ActiveDatabaseSnapshot Active() const {
         std::scoped_lock lock(mu_);
         ActiveDatabaseSnapshot snapshot;
-        if (active_name_.empty())
+        if (active_name_.empty() || !active_index_)
             return snapshot;
         snapshot.exists = true;
         snapshot.name = active_name_;
@@ -731,10 +878,8 @@ class DatabaseManager {
     }
 
     bool CreateDatabase(const std::string& name, const std::string& data_file, std::string& err) {
-        if (name.empty()) {
-            err = "Database name is required.";
+        if (!IsValidDatabaseName(name, err))
             return false;
-        }
         if (data_file.empty()) {
             err = "Data file path is required.";
             return false;
@@ -751,7 +896,7 @@ class DatabaseManager {
         }
 
         try {
-            IndexBuilder builder(name, data_file);
+            IndexBuilder builder(name, data_file, data_dir_.string());
             if (!builder.Build()) {
                 err = "Failed to build database: " + name;
                 return false;
@@ -764,26 +909,27 @@ class DatabaseManager {
     }
 
     bool RemoveDatabaseFiles(const std::string& name, std::string& err) {
-        if (name.empty()) {
-            err = "Database name is required.";
+        if (!IsValidDatabaseName(name, err))
             return false;
-        }
 
+        // Wait for all in-flight queries to finish before releasing mmaps and deleting files.
+        std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mu_);
+        std::shared_ptr<IndexRetriever> old_index;
         {
             std::scoped_lock lock(mu_);
-            if (active_name_ == name && active_index_) {
-                active_index_->Close();
-                active_index_.reset();
+            if (active_name_ == name) {
+                old_index = std::move(active_index_);
                 active_name_.clear();
                 active_stats_ = DatabaseStats{};
             }
         }
+        old_index.reset();
 
         const fs::path db_path = DbPath(name);
-        if (!fs::exists(db_path))
+        std::error_code ec;
+        if (!fs::exists(db_path, ec))
             return true;
 
-        std::error_code ec;
         fs::remove_all(db_path, ec);
         if (ec) {
             err = "Failed to remove database files: " + db_path.string();
@@ -793,9 +939,16 @@ class DatabaseManager {
     }
 
     bool LoadDatabase(const std::string& name, std::string& err, DatabaseStats* out_stats = nullptr) {
-        if (name.empty()) {
-            err = "Database name is required.";
+        if (!IsValidDatabaseName(name, err))
             return false;
+
+        {
+            std::scoped_lock lock(mu_);
+            if (active_name_ == name && active_index_) {
+                if (out_stats != nullptr)
+                    *out_stats = active_stats_;
+                return true;
+            }
         }
 
         const fs::path db_path = DbPath(name);
@@ -806,25 +959,23 @@ class DatabaseManager {
 
         std::shared_ptr<IndexRetriever> index;
         try {
-            // Server needs ID -> string conversion for JSON results, so dictionary nodes must be loaded.
-            index = std::make_shared<IndexRetriever>(db_path.string(), true);
+            index = MakeManagedIndex(db_path.string());
         } catch (const std::exception& e) {
             err = std::string("Load database failed: ") + e.what();
             return false;
         }
         const DatabaseStats stats = BuildDatabaseStats(index);
 
-        std::scoped_lock lock(mu_);
-        // Merge load & switch behavior:
-        // If there is an active database, release its resources before activating the new one.
-        if (active_index_) {
-            active_index_->Close();
-            active_index_.reset();
-            active_name_.clear();
+        std::shared_ptr<IndexRetriever> old_index;
+        {
+            std::scoped_lock lock(mu_);
+            old_index = std::move(active_index_);
+            active_name_ = name;
+            active_index_ = std::move(index);
+            active_stats_ = stats;
         }
-        active_name_ = name;
-        active_index_ = index;
-        active_stats_ = stats;
+        // Dropping old_index outside the lock safely closes mmaps once any in-flight query finishes.
+        old_index.reset();
 
         if (out_stats != nullptr)
             *out_stats = stats;
@@ -832,8 +983,10 @@ class DatabaseManager {
     }
 
    private:
-    static fs::path DbPath(const std::string& db_name) { return fs::path(kDbArchiveDir) / db_name; }
+    fs::path DbPath(const std::string& db_name) const { return data_dir_ / db_name; }
 
+    fs::path data_dir_;
+    mutable std::shared_mutex lifecycle_mu_;
     mutable std::mutex mu_;
     std::string active_name_;
     std::shared_ptr<IndexRetriever> active_index_;
@@ -844,22 +997,35 @@ class DatabaseManager {
 namespace apex {
 
 int Server(int argc, char** argv) {
-    if (HasArg(argc, argv, "-h") || HasArg(argc, argv, "--help")) {
+    ServerConfig cfg;
+    bool show_help = false;
+    std::string arg_err;
+    if (!ParseServerArgs(argc, argv, cfg, show_help, arg_err)) {
+        std::cerr << "error: " << arg_err << std::endl;
+        std::cerr << kServerHelpInfo << std::endl;
+        return 1;
+    }
+    if (show_help) {
         std::cout << kServerHelpInfo << std::endl;
         return 0;
     }
 
-    const std::string host = GetArgValue(argc, argv, "--host", std::string(kDefaultHost));
-    const int port = static_cast<int>(GetArgUInt(argc, argv, "--port", kDefaultPort));
-    const uint max_threads = GetArgUInt(argc, argv, "--threads", kDefaultQueryThreads);
-    const uint max_upload_mb = GetArgUInt(argc, argv, "--max-upload-mb", kDefaultMaxUploadMB);
-
-    DatabaseManager manager;
-    UploadRegistry upload_registry;
+    DatabaseManager manager(cfg.data_dir);
+    UploadRegistry upload_registry(cfg.data_dir);
     CreateProgressTracker create_tracker;
+
+    if (!cfg.initial_database.empty()) {
+        std::string load_err;
+        if (!manager.LoadDatabase(cfg.initial_database, load_err)) {
+            std::cerr << "error: failed to load initial database '" << cfg.initial_database << "': " << load_err
+                      << std::endl;
+            return 1;
+        }
+    }
+
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(8); };
-    server.set_payload_max_length(static_cast<size_t>(max_upload_mb) * 1024 * 1024);
+    server.set_payload_max_length(static_cast<size_t>(cfg.max_upload_mb) * 1024 * 1024);
 
     const auto reject_if_creating = [&](httplib::Response& res) -> bool {
         if (!create_tracker.IsRunning())
@@ -886,8 +1052,10 @@ int Server(int argc, char** argv) {
     server.Get("/apex/ui", [](const httplib::Request&, httplib::Response& res) { res.set_redirect("/apex/ui/"); });
 
     server.Get("/healthz", [](const httplib::Request&, httplib::Response& res) {
-        SetCorsHeaders(res);
-        res.set_content("{\"status\":\"ok\"}", "application/json;charset=utf-8");
+        WriteJson(res, 200, [](auto& writer) {
+            writer.Key("status");
+            writer.String("ok");
+        });
     });
 
     server.Post("/apex/databases/upload/init", [&](const httplib::Request& req, httplib::Response& res) {
@@ -917,19 +1085,14 @@ int Server(int argc, char** argv) {
             return;
         }
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("upload_id");
-        writer.String(upload_id.c_str());
-        writer.Key("message");
-        writer.String("Upload session initialized.");
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("upload_id");
+            writer.String(upload_id.c_str());
+            writer.Key("message");
+            writer.String("Upload session initialized.");
+        });
     });
 
     server.Post("/apex/databases/upload/chunk", [&](const httplib::Request& req, httplib::Response& res) {
@@ -958,8 +1121,7 @@ int Server(int argc, char** argv) {
                 WriteError(res, 400, "Missing upload chunk file field 'data_chunk'.");
                 return;
             }
-            auto chunk_file = req.form.get_file("data_chunk");
-            chunk_content = chunk_file.content;
+            chunk_content = req.form.get_file("data_chunk").content;
         } else {
             rapidjson::Document doc;
             std::string parse_err;
@@ -972,7 +1134,7 @@ int Server(int argc, char** argv) {
                 doc_ptr = &doc;
             }
             upload_id = ReadStringField(req, doc_ptr, {"upload_id"});
-            std::string chunk_index_str = ReadStringField(req, doc_ptr, {"chunk_index"});
+            const std::string chunk_index_str = ReadStringField(req, doc_ptr, {"chunk_index"});
             if (!ParseUInt64(chunk_index_str, &chunk_index)) {
                 WriteError(res, 400, "chunk_index must be an unsigned integer.");
                 return;
@@ -988,52 +1150,41 @@ int Server(int argc, char** argv) {
             return;
         }
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("upload_id");
-        writer.String(upload_id.c_str());
-        writer.Key("chunk_index");
-        writer.Uint64(chunk_index);
-        writer.Key("received_bytes");
-        writer.Uint64(total_bytes);
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("upload_id");
+            writer.String(upload_id.c_str());
+            writer.Key("chunk_index");
+            writer.Uint64(chunk_index);
+            writer.Key("received_bytes");
+            writer.Uint64(total_bytes);
+        });
     });
 
     server.Get("/apex/databases/create/progress", [&](const httplib::Request&, httplib::Response& res) {
         const auto snapshot = create_tracker.GetSnapshot();
-
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("running");
-        writer.Bool(snapshot.running);
-        writer.Key("cancel_requested");
-        writer.Bool(snapshot.cancel_requested);
-        writer.Key("status");
-        writer.String(snapshot.status.c_str());
-        writer.Key("database");
-        if (snapshot.database.empty())
-            writer.Null();
-        else
-            writer.String(snapshot.database.c_str());
-        writer.Key("progress_percent");
-        writer.Int(snapshot.progress_percent);
-        writer.Key("step");
-        writer.String(snapshot.step.c_str());
-        writer.Key("message");
-        writer.String(snapshot.message.c_str());
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("running");
+            writer.Bool(snapshot.running);
+            writer.Key("cancel_requested");
+            writer.Bool(snapshot.cancel_requested);
+            writer.Key("status");
+            writer.String(snapshot.status.c_str());
+            writer.Key("database");
+            if (snapshot.database.empty())
+                writer.Null();
+            else
+                writer.String(snapshot.database.c_str());
+            writer.Key("progress_percent");
+            writer.Int(snapshot.progress_percent);
+            writer.Key("step");
+            writer.String(snapshot.step.c_str());
+            writer.Key("message");
+            writer.String(snapshot.message.c_str());
+        });
     });
 
     server.Post("/apex/databases/create/cancel", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1055,95 +1206,88 @@ int Server(int argc, char** argv) {
         create_tracker.RequestCancel();
         const bool running = create_tracker.IsRunning();
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("running");
-        writer.Bool(running);
-        writer.Key("message");
-        if (running)
-            writer.String("Cancel request accepted. Waiting for current step to finish.");
-        else
-            writer.String("No running create task. Upload cache cleaned if provided.");
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("running");
+            writer.Bool(running);
+            writer.Key("message");
+            if (running)
+                writer.String("Cancel request accepted. Waiting for current step to finish.");
+            else
+                writer.String("No running create task. Upload cache cleaned if provided.");
+        });
     });
 
     server.Get("/apex/databases", [&](const httplib::Request&, httplib::Response& res) {
         if (reject_if_creating(res))
             return;
 
-        const auto existing = manager.ExistingDatabases();
-        const auto existing_details = manager.ExistingDatabaseDetails();
+        const auto entries = manager.ExistingDatabaseEntries();
         const auto loaded = manager.LoadedDatabases();
         const auto details = manager.LoadedDatabaseDetails();
         const auto active = manager.Active();
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("active_database");
-        if (active.exists)
-            writer.String(active.name.c_str());
-        else
-            writer.Null();
+        std::vector<std::string> existing;
+        existing.reserve(entries.size());
+        for (const auto& entry : entries)
+            existing.push_back(entry.name);
 
-        writer.Key("active_database_stats");
-        if (active.exists)
-            WriteDatabaseStats(writer, active.stats);
-        else
-            writer.Null();
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("active_database");
+            if (active.exists)
+                writer.String(active.name.c_str());
+            else
+                writer.Null();
 
-        writer.Key("existing_databases");
-        WriteDatabaseList(writer, existing);
+            writer.Key("active_database_stats");
+            if (active.exists)
+                WriteDatabaseStats(writer, active.stats);
+            else
+                writer.Null();
 
-        writer.Key("loaded_databases");
-        WriteDatabaseList(writer, loaded);
+            writer.Key("existing_databases");
+            WriteDatabaseList(writer, existing);
 
-        writer.Key("loaded_database_details");
-        writer.StartArray();
-        for (const auto& [name, stats] : details) {
-            writer.StartObject();
-            writer.Key("name");
-            writer.String(name.c_str());
-            writer.Key("stats");
-            WriteDatabaseStats(writer, stats);
-            writer.EndObject();
-        }
-        writer.EndArray();
+            writer.Key("loaded_databases");
+            WriteDatabaseList(writer, loaded);
 
-        writer.Key("existing_database_details");
-        writer.StartArray();
-        for (const auto& [name, stats] : existing_details) {
-            const DatabaseDiskUsage usage = ReadDatabaseDiskUsage(name);
-            writer.StartObject();
-            writer.Key("name");
-            writer.String(name.c_str());
-            writer.Key("stats");
-            WriteDatabaseStats(writer, stats);
-            writer.Key("index_size_bytes");
-            writer.Uint64(usage.index_size_bytes);
-            writer.Key("dictionary_size_bytes");
-            writer.Uint64(usage.dictionary_size_bytes);
-            writer.Key("total_size_bytes");
-            writer.Uint64(usage.total_size_bytes);
-            writer.Key("loaded");
-            writer.Bool(std::find(loaded.begin(), loaded.end(), name) != loaded.end());
-            writer.Key("active");
-            writer.Bool(active.exists && active.name == name);
-            writer.EndObject();
-        }
-        writer.EndArray();
-        writer.EndObject();
+            writer.Key("loaded_database_details");
+            writer.StartArray();
+            for (const auto& [name, stats] : details) {
+                writer.StartObject();
+                writer.Key("name");
+                writer.String(name.c_str());
+                writer.Key("stats");
+                WriteDatabaseStats(writer, stats);
+                writer.EndObject();
+            }
+            writer.EndArray();
 
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+            writer.Key("existing_database_details");
+            writer.StartArray();
+            for (const auto& entry : entries) {
+                writer.StartObject();
+                writer.Key("name");
+                writer.String(entry.name.c_str());
+                writer.Key("stats");
+                WriteDatabaseStats(writer, entry.stats);
+                writer.Key("index_size_bytes");
+                writer.Uint64(entry.disk.index_size_bytes);
+                writer.Key("dictionary_size_bytes");
+                writer.Uint64(entry.disk.dictionary_size_bytes);
+                writer.Key("total_size_bytes");
+                writer.Uint64(entry.disk.total_size_bytes);
+                writer.Key("loaded");
+                writer.Bool(std::find(loaded.begin(), loaded.end(), entry.name) != loaded.end());
+                writer.Key("active");
+                writer.Bool(active.exists && active.name == entry.name);
+                writer.EndObject();
+            }
+            writer.EndArray();
+        });
     });
 
     server.Post("/apex/databases/create", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1167,7 +1311,8 @@ int Server(int argc, char** argv) {
                     return;
                 }
                 std::string upload_err;
-                if (!SaveUploadedDataFile(name.empty() ? "db" : name, file, uploaded_temp_file, upload_err)) {
+                if (!SaveUploadedDataFile(manager.DataDir(), name.empty() ? "db" : name, file, uploaded_temp_file,
+                                          upload_err)) {
                     WriteError(res, 400, upload_err);
                     return;
                 }
@@ -1190,11 +1335,6 @@ int Server(int argc, char** argv) {
             upload_id = ReadStringField(req, doc_ptr, {"upload_id"});
         }
 
-        if (name.empty()) {
-            WriteError(res, 400, "Database name is required.");
-            return;
-        }
-
         auto cleanup_uploaded_temp_files = [&]() {
             if (!uploaded_temp_file.empty()) {
                 std::error_code ec;
@@ -1203,6 +1343,13 @@ int Server(int argc, char** argv) {
             if (!upload_id.empty())
                 upload_registry.RemoveSession(upload_id);
         };
+
+        std::string name_err;
+        if (!IsValidDatabaseName(name, name_err)) {
+            cleanup_uploaded_temp_files();
+            WriteError(res, 400, name_err);
+            return;
+        }
 
         if (data_file.empty() && !upload_id.empty()) {
             std::string resolve_err;
@@ -1256,19 +1403,26 @@ int Server(int argc, char** argv) {
         create_tracker.Update(
             35, "准备建库", "文件校验通过，已检查前 " + std::to_string(checked_lines) + " 条 RDF 语句。");
 
-        std::atomic<bool> build_done(false);
+        std::mutex build_mu;
+        std::condition_variable build_cv;
+        bool build_done = false;
         std::thread build_progress_thread([&]() {
             int progress = 45;
-            while (!build_done.load()) {
+            std::unique_lock<std::mutex> lk(build_mu);
+            while (!build_done) {
                 create_tracker.Update(progress, "创建数据库", "正在构建索引与字典，请耐心等待。");
                 progress = std::min(progress + 1, 85);
-                std::this_thread::sleep_for(std::chrono::milliseconds(900));
+                build_cv.wait_for(lk, std::chrono::milliseconds(900), [&] { return build_done; });
             }
         });
 
         std::string err;
         const bool created = manager.CreateDatabase(name, data_file, err);
-        build_done = true;
+        {
+            std::scoped_lock lk(build_mu);
+            build_done = true;
+        }
+        build_cv.notify_one();
         build_progress_thread.join();
 
         if (!created) {
@@ -1298,23 +1452,19 @@ int Server(int argc, char** argv) {
         }
 
         cleanup_uploaded_temp_files();
-        create_tracker.FinishSuccess("Database created and activated: " + name);
+        const std::string success_msg = "Database created and activated: " + name;
+        create_tracker.FinishSuccess(success_msg);
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("message");
-        writer.String(("Database created and activated: " + name).c_str());
-        writer.Key("database");
-        writer.String(name.c_str());
-        writer.Key("stats");
-        WriteDatabaseStats(writer, stats);
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("message");
+            writer.String(success_msg.c_str());
+            writer.Key("database");
+            writer.String(name.c_str());
+            writer.Key("stats");
+            WriteDatabaseStats(writer, stats);
+        });
     });
 
     server.Post("/apex/databases/load", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1340,23 +1490,19 @@ int Server(int argc, char** argv) {
             return;
         }
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("message");
-        writer.String(("Database loaded and activated: " + name).c_str());
-        writer.Key("database");
-        writer.String(name.c_str());
-        writer.Key("stats");
-        WriteDatabaseStats(writer, stats);
-        writer.Key("active_database");
-        writer.String(name.c_str());
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        const std::string msg = "Database loaded and activated: " + name;
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("message");
+            writer.String(msg.c_str());
+            writer.Key("database");
+            writer.String(name.c_str());
+            writer.Key("stats");
+            WriteDatabaseStats(writer, stats);
+            writer.Key("active_database");
+            writer.String(name.c_str());
+        });
     });
 
     server.Post("/apex/databases/delete", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1375,8 +1521,9 @@ int Server(int argc, char** argv) {
         }
 
         const std::string name = ReadStringField(req, doc_ptr, {"database", "name"});
-        if (name.empty()) {
-            WriteError(res, 400, "Database name is required.");
+        std::string err;
+        if (!IsValidDatabaseName(name, err)) {
+            WriteError(res, 400, err);
             return;
         }
 
@@ -1386,25 +1533,20 @@ int Server(int argc, char** argv) {
             return;
         }
 
-        std::string err;
         if (!manager.RemoveDatabaseFiles(name, err)) {
             WriteError(res, 500, err);
             return;
         }
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("message");
-        writer.String(("Database deleted: " + name).c_str());
-        writer.Key("database");
-        writer.String(name.c_str());
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        const std::string msg = "Database deleted: " + name;
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("message");
+            writer.String(msg.c_str());
+            writer.Key("database");
+            writer.String(name.c_str());
+        });
     });
 
     server.Get("/apex/database", [&](const httplib::Request&, httplib::Response& res) {
@@ -1414,30 +1556,24 @@ int Server(int argc, char** argv) {
         const auto active = manager.Active();
         const auto loaded = manager.LoadedDatabases();
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("active_database");
+            if (active.exists)
+                writer.String(active.name.c_str());
+            else
+                writer.Null();
 
-        writer.Key("active_database");
-        if (active.exists)
-            writer.String(active.name.c_str());
-        else
-            writer.Null();
+            writer.Key("active_database_stats");
+            if (active.exists)
+                WriteDatabaseStats(writer, active.stats);
+            else
+                writer.Null();
 
-        writer.Key("active_database_stats");
-        if (active.exists)
-            WriteDatabaseStats(writer, active.stats);
-        else
-            writer.Null();
-
-        writer.Key("loaded_databases");
-        WriteDatabaseList(writer, loaded);
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+            writer.Key("loaded_databases");
+            WriteDatabaseList(writer, loaded);
+        });
     });
 
     server.Get("/apex/stats", [&](const httplib::Request&, httplib::Response& res) {
@@ -1450,19 +1586,14 @@ int Server(int argc, char** argv) {
             return;
         }
 
-        rapidjson::StringBuffer buf;
-        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-        writer.StartObject();
-        writer.Key("ok");
-        writer.Bool(true);
-        writer.Key("database");
-        writer.String(active.name.c_str());
-        writer.Key("stats");
-        WriteDatabaseStats(writer, active.stats);
-        writer.EndObject();
-
-        SetCorsHeaders(res);
-        res.set_content(buf.GetString(), "application/json;charset=utf-8");
+        WriteJson(res, 200, [&](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("database");
+            writer.String(active.name.c_str());
+            writer.Key("stats");
+            WriteDatabaseStats(writer, active.stats);
+        });
     });
 
     const auto query_handler = [&](const httplib::Request& req, httplib::Response& res) {
@@ -1481,6 +1612,9 @@ int Server(int argc, char** argv) {
         if (sparql.empty() && doc_ptr == nullptr && !req.body.empty())
             sparql = req.body;
 
+        const uint64_t max_rows = std::clamp<uint64_t>(
+            ReadUInt64Field(req, doc_ptr, {"max_rows"}, kDefaultMaxQueryResultRows), 1, kHardMaxQueryResultRows);
+
         const std::string db_name = ReadStringField(req, doc_ptr, {"database", "db"});
         if (!db_name.empty()) {
             std::string err;
@@ -1490,6 +1624,7 @@ int Server(int argc, char** argv) {
             }
         }
 
+        auto query_guard = manager.LockForQuery();
         const auto active = manager.Active();
         if (!active.exists || !active.index) {
             WriteError(res, 400, "No active database. Please load and switch a database first.");
@@ -1504,103 +1639,101 @@ int Server(int argc, char** argv) {
             const auto begin = std::chrono::high_resolution_clock::now();
 
             SPARQLParser parser(sparql);
-            QueryExecutor executor(active.index, parser, max_threads);
+            QueryExecutor executor(active.index, parser, cfg.max_threads);
             executor.Query();
             const auto& project_vars = parser.ProjectVariables();
 
-            rapidjson::StringBuffer buf;
-            rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
-            writer.StartObject();
-            writer.Key("ok");
-            writer.Bool(true);
-            writer.Key("database");
-            writer.String(active.name.c_str());
-            writer.Key("database_stats");
-            WriteDatabaseStats(writer, active.stats);
+            WriteJson(
+                res, 200,
+                [&](auto& writer) {
+                    writer.Key("ok");
+                    writer.Bool(true);
+                    writer.Key("database");
+                    writer.String(active.name.c_str());
+                    writer.Key("database_stats");
+                    WriteDatabaseStats(writer, active.stats);
 
-            writer.Key("head");
-            writer.StartObject();
-            writer.Key("vars");
-            writer.StartArray();
-            for (const auto& var : project_vars)
-                writer.String(var.c_str());
-            writer.EndArray();
-            writer.EndObject();
-
-            writer.Key("results");
-            writer.StartObject();
-            writer.Key("bindings");
-            writer.StartArray();
-            const QueryExecutor::ResultStreamStats stream_stats = executor.StreamResultRows(
-                [&writer](const std::vector<std::string>& row) {
+                    writer.Key("head");
+                    writer.StartObject();
+                    writer.Key("vars");
                     writer.StartArray();
-                    for (const auto& value : row)
-                        writer.String(value.c_str());
+                    for (const auto& var : project_vars)
+                        writer.String(var.c_str());
                     writer.EndArray();
+                    writer.EndObject();
+
+                    writer.Key("results");
+                    writer.StartObject();
+                    writer.Key("bindings");
+                    writer.StartArray();
+                    const QueryExecutor::ResultStreamStats stream_stats = executor.StreamResultRows(
+                        [&writer](const std::vector<std::string>& row) {
+                            writer.StartArray();
+                            for (const auto& value : row)
+                                writer.String(value.c_str());
+                            writer.EndArray();
+                        },
+                        max_rows);
+                    writer.EndArray();
+                    writer.Key("count");
+                    writer.Uint64(stream_stats.row_count);
+                    writer.Key("returned_count");
+                    writer.Uint64(stream_stats.returned_row_count);
+                    writer.Key("truncated");
+                    writer.Bool(stream_stats.truncated);
+                    writer.Key("truncated_limit");
+                    writer.Uint64(max_rows);
+                    writer.EndObject();
+
+                    const auto end = std::chrono::high_resolution_clock::now();
+                    const std::chrono::duration<double, std::milli> diff = end - begin;
+                    const uint64_t row_count = stream_stats.row_count;
+                    const uint64_t returned_row_count = stream_stats.returned_row_count;
+                    const uint64_t column_count = project_vars.size();
+                    const uint64_t cell_count = returned_row_count * column_count;
+                    const uint64_t total_cell_count = row_count * column_count;
+                    const double non_empty_ratio =
+                        cell_count == 0 ? 0.0 : (100.0 * stream_stats.non_empty_cells / cell_count);
+                    const double avg_value_chars =
+                        cell_count == 0 ? 0.0 : (1.0 * stream_stats.total_chars / cell_count);
+
+                    writer.Key("metrics");
+                    writer.StartObject();
+                    writer.Key("elapsed_ms");
+                    writer.Double(diff.count());
+                    writer.Key("execute_ms");
+                    writer.Double(executor.execute_cost());
+                    writer.Key("build_group_ms");
+                    writer.Double(executor.build_group_cost());
+                    writer.Key("gen_result_ms");
+                    writer.Double(executor.gen_result_cost());
+                    writer.EndObject();
+
+                    writer.Key("query_stats");
+                    writer.StartObject();
+                    writer.Key("row_count");
+                    writer.Uint64(row_count);
+                    writer.Key("returned_row_count");
+                    writer.Uint64(returned_row_count);
+                    writer.Key("column_count");
+                    writer.Uint64(column_count);
+                    writer.Key("cell_count");
+                    writer.Uint64(cell_count);
+                    writer.Key("total_cell_count");
+                    writer.Uint64(total_cell_count);
+                    writer.Key("non_empty_cells");
+                    writer.Uint64(stream_stats.non_empty_cells);
+                    writer.Key("non_empty_ratio_percent");
+                    writer.Double(non_empty_ratio);
+                    writer.Key("avg_value_chars");
+                    writer.Double(avg_value_chars);
+                    writer.Key("truncated");
+                    writer.Bool(stream_stats.truncated);
+                    writer.Key("truncated_limit");
+                    writer.Uint64(max_rows);
+                    writer.EndObject();
                 },
-                kMaxQueryResultRows);
-            writer.EndArray();
-            writer.Key("count");
-            writer.Uint64(stream_stats.row_count);
-            writer.Key("returned_count");
-            writer.Uint64(stream_stats.returned_row_count);
-            writer.Key("truncated");
-            writer.Bool(stream_stats.truncated);
-            writer.Key("truncated_limit");
-            writer.Uint64(kMaxQueryResultRows);
-            writer.EndObject();
-
-            const auto end = std::chrono::high_resolution_clock::now();
-            const std::chrono::duration<double, std::milli> diff = end - begin;
-            const uint64_t row_count = stream_stats.row_count;
-            const uint64_t returned_row_count = stream_stats.returned_row_count;
-            const uint64_t column_count = project_vars.size();
-            const uint64_t cell_count = returned_row_count * column_count;
-            const uint64_t total_cell_count = row_count * column_count;
-            const double non_empty_ratio =
-                cell_count == 0 ? 0.0 : (100.0 * stream_stats.non_empty_cells / cell_count);
-            const double avg_value_chars = cell_count == 0 ? 0.0 : (1.0 * stream_stats.total_chars / cell_count);
-
-            writer.Key("metrics");
-            writer.StartObject();
-            writer.Key("elapsed_ms");
-            writer.Double(diff.count());
-            writer.Key("execute_ms");
-            writer.Double(executor.execute_cost());
-            writer.Key("build_group_ms");
-            writer.Double(executor.build_group_cost());
-            writer.Key("gen_result_ms");
-            writer.Double(executor.gen_result_cost());
-            writer.EndObject();
-
-            writer.Key("query_stats");
-            writer.StartObject();
-            writer.Key("row_count");
-            writer.Uint64(row_count);
-            writer.Key("returned_row_count");
-            writer.Uint64(returned_row_count);
-            writer.Key("column_count");
-            writer.Uint64(column_count);
-            writer.Key("cell_count");
-            writer.Uint64(cell_count);
-            writer.Key("total_cell_count");
-            writer.Uint64(total_cell_count);
-            writer.Key("non_empty_cells");
-            writer.Uint64(stream_stats.non_empty_cells);
-            writer.Key("non_empty_ratio_percent");
-            writer.Double(non_empty_ratio);
-            writer.Key("avg_value_chars");
-            writer.Double(avg_value_chars);
-            writer.Key("truncated");
-            writer.Bool(stream_stats.truncated);
-            writer.Key("truncated_limit");
-            writer.Uint64(kMaxQueryResultRows);
-            writer.EndObject();
-
-            writer.EndObject();
-
-            SetCorsHeaders(res);
-            res.set_content(buf.GetString(), "application/sparql-results+json;charset=utf-8");
+                "application/sparql-results+json;charset=utf-8");
         } catch (const SPARQLParser::ParserException& e) {
             WriteError(res, 400, e.to_string());
         } catch (const std::exception& e) {
@@ -1610,36 +1743,31 @@ int Server(int argc, char** argv) {
 
     server.Get("/apex/query", query_handler);
     server.Post("/apex/query", query_handler);
-
-    // Alias for compatibility with SPARQL naming.
     server.Get("/apex/sparql", query_handler);
     server.Post("/apex/sparql", query_handler);
-
-    server.Options("/apex/databases", options_handler);
-    server.Options("/apex/databases/upload/init", options_handler);
-    server.Options("/apex/databases/upload/chunk", options_handler);
-    server.Options("/apex/databases/create", options_handler);
-    server.Options("/apex/databases/create/progress", options_handler);
-    server.Options("/apex/databases/create/cancel", options_handler);
-    server.Options("/apex/databases/load", options_handler);
-    server.Options("/apex/databases/delete", options_handler);
-    server.Options("/apex/database", options_handler);
-    server.Options("/apex/stats", options_handler);
-    server.Options("/apex/query", options_handler);
-    server.Options("/apex/sparql", options_handler);
+    server.Options("/apex/.*", options_handler);
 
     server.Post("/apex/disconnect", [&](const httplib::Request&, httplib::Response& res) {
-        SetCorsHeaders(res);
-        res.set_content("{\"ok\":true,\"message\":\"Disconnected\"}", "application/json;charset=utf-8");
+        WriteJson(res, 200, [](auto& writer) {
+            writer.Key("ok");
+            writer.Bool(true);
+            writer.Key("message");
+            writer.String("Disconnected");
+        });
         server.stop();
     });
 
-    std::cout << "APEX server listening on " << host << ":" << port << std::endl;
-    std::cout << "UI: http://" << host << ":" << port << "/apex/ui/" << std::endl;
-    std::cout << "Max upload payload: " << max_upload_mb << " MB" << std::endl;
-    std::cout << "No database is loaded at startup. Use /apex/databases/* APIs." << std::endl;
-    if (!server.listen(host, port)) {
-        std::cerr << "failed to start server on " << host << ":" << port << std::endl;
+    std::cout << "APEX server listening on " << cfg.host << ":" << cfg.port << std::endl;
+    std::cout << "UI: http://" << cfg.host << ":" << cfg.port << "/apex/ui/" << std::endl;
+    std::cout << "Data dir: " << cfg.data_dir.string() << ", threads: " << cfg.max_threads
+              << ", max upload: " << cfg.max_upload_mb << " MB" << std::endl;
+    if (!cfg.initial_database.empty())
+        std::cout << "Loaded initial database: " << cfg.initial_database << std::endl;
+    else
+        std::cout << "No database is loaded at startup. Use /apex/databases/* APIs." << std::endl;
+
+    if (!server.listen(cfg.host, cfg.port)) {
+        std::cerr << "failed to start server on " << cfg.host << ":" << cfg.port << std::endl;
         return 1;
     }
     return 0;

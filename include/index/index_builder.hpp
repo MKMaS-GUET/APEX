@@ -67,7 +67,7 @@ class IndexBuilder {
      * @param db_name The name of the database.
      * @param data_file The path to the RDF data file.
      */
-    IndexBuilder(std::string db_name, std::string data_file);
+    IndexBuilder(std::string db_name, std::string data_file, std::string archive_dir = "./DB_DATA_ARCHIVE");
 
     /**
      * @brief Builds the RDF indexes and dictionaries.

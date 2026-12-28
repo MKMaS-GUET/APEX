@@ -10,13 +10,16 @@
 #include "utils/mmap.hpp"
 #include "utils/vbyte.hpp"
 
-IndexBuilder::IndexBuilder(std::string db_name, std::string data_file) {
-    db_name_ = db_name;
-    data_file_ = data_file;
-    db_index_path_ = "./DB_DATA_ARCHIVE/" + db_name_ + "/index/";
+IndexBuilder::IndexBuilder(std::string db_name, std::string data_file, std::string archive_dir) {
+    db_name_ = std::move(db_name);
+    data_file_ = std::move(data_file);
+    const fs::path db_root = (db_name_.find('/') != std::string::npos)
+                                 ? fs::path(db_name_)
+                                 : (fs::path(archive_dir) / db_name_);
+    db_index_path_ = (db_root / "index").string() + "/";
     spo_index_path_ = db_index_path_ + "spo/";
     ops_index_path_ = db_index_path_ + "ops/";
-    db_dictionary_path_ = "./DB_DATA_ARCHIVE/" + db_name_ + "/dictionary/";
+    db_dictionary_path_ = (db_root / "dictionary").string() + "/";
 
     fs::path db_path = db_index_path_;
     if (!fs::exists(db_path))

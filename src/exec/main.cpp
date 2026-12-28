@@ -28,8 +28,8 @@ constexpr std::string_view kHelpInfo =
     "    Usage: apex build [OPTIONS]\n"
     "\n"
     "    Options:\n"
-    "      -d, --database <PATH>   Specify the path of the database.\n"
-    "      -f, --file <FILE>       Specify the input file to build the database.\n"
+    "      -d, --database <PATH>   Specify the name or path of the database.\n"
+    "      -f, --file <FILE>       Specify the input N-Triples file to build the database.\n"
     "\n"
     "  query\n"
     "    Query an RDF database.\n"
@@ -37,7 +37,7 @@ constexpr std::string_view kHelpInfo =
     "    Usage: apex query [OPTIONS]\n"
     "\n"
     "    Options:\n"
-    "      -d, --database <PATH>   Specify the path of the database.\n"
+    "      -d, --database <PATH>   Specify the name or path of the database.\n"
     "      -f, --file <FILE>       Specify the file containing the queries.\n"
     "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n"
     "      -p, --print             Print query results (default: on for query).\n"
@@ -49,10 +49,12 @@ constexpr std::string_view kHelpInfo =
     "    Usage: apex server [OPTIONS]\n"
     "\n"
     "    Options:\n"
-    "      --host <HOST>            Bind host (default: 0.0.0.0).\n"
-    "      --port <PORT>            Bind port (default: 8080).\n"
-    "      --threads <NUM>          Query threads for API requests (default: 32).\n"
-    "      --max-upload-mb <NUM>    Max upload payload in MB (default: 20480).\n"
+    "      --host <HOST>           Bind host (default: 0.0.0.0).\n"
+    "      --port <PORT>           Bind port (default: 8080).\n"
+    "      -t, --threads <NUM>     Query threads for API requests (default: 32).\n"
+    "      --data-dir <DIR>        Database archive directory (default: ./DB_DATA_ARCHIVE).\n"
+    "      -d, --database <NAME>   Optional database to load at startup.\n"
+    "      --max-upload-mb <NUM>   Max upload payload in MB (default: 20480).\n"
     "\n"
     "  train\n"
     "    Train variable order generator.\n"
@@ -60,7 +62,7 @@ constexpr std::string_view kHelpInfo =
     "    Usage: apex train [OPTIONS]\n"
     "\n"
     "    Options:\n"
-    "      -d, --database <NAME>   Specify the name of the database.\n"
+    "      -d, --database <PATH>   Specify the name or path of the database.\n"
     "      -f, --file <FILE>       Specify the file containing the queries to train.\n"
     "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n"
     "\n"
@@ -70,7 +72,7 @@ constexpr std::string_view kHelpInfo =
     "    Usage: apex test [OPTIONS]\n"
     "\n"
     "    Options:\n"
-    "      -d, --database <NAME>   Specify the name of the database.\n"
+    "      -d, --database <PATH>   Specify the name or path of the database.\n"
     "      -f, --file <FILE>       Specify the file containing the queries to test.\n"
     "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n"
     "      -p, --print             Print query results (default: off for test).\n"
@@ -81,13 +83,27 @@ constexpr std::string_view kHelpInfo =
     std::exit(code);
 }
 
+bool ParsePositiveUInt(const std::string& raw, unsigned int& out) {
+    if (raw.empty() || raw[0] == '-')
+        return false;
+    try {
+        size_t pos = 0;
+        unsigned long value = std::stoul(raw, &pos, 10);
+        if (pos != raw.size() || value == 0 || value > 65535)
+            return false;
+        out = static_cast<unsigned int>(value);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::string NormalizeDbPath(const std::string& db_path_raw) {
     if (db_path_raw.empty())
         return {};
-    std::string db_path = db_path_raw;
-    if (db_path.find('/') == std::string::npos)
-        db_path = std::string(kDbArchive) + db_path;
-    return db_path;
+    if (db_path_raw.find('/') != std::string::npos)
+        return db_path_raw;
+    return std::string(kDbArchive) + db_path_raw;
 }
 }  // namespace
 
@@ -95,7 +111,7 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         std::cout << kHelpInfo << std::endl;
         std::cerr << "error: the following arguments are required: command" << std::endl;
-        return 0;
+        return 1;
     }
 
     const std::string command = argv[1];
@@ -105,8 +121,8 @@ int main(int argc, char** argv) {
     if (command != "build" && command != "query" && command != "server" && command != "train" &&
         command != "test") {
         std::cout << kHelpInfo << std::endl;
-        std::cerr << "error: the following arguments are required: command" << std::endl;
-        return 0;
+        std::cerr << "error: unrecognized command: " << command << std::endl;
+        return 1;
     }
 
     if (command == "server")
@@ -114,7 +130,7 @@ int main(int argc, char** argv) {
 
     std::string db_path;
     std::string file_path;
-    int max_threads = 0;
+    unsigned int max_threads = 32;
     bool print_results = (command == "query");
     auto consume_value = [&](int& i, const std::string& flag) -> std::string {
         if (i + 1 >= argc || argv[i + 1][0] == '-') {
@@ -137,8 +153,12 @@ int main(int argc, char** argv) {
             file_path = consume_value(i, flag);
             continue;
         }
-        if (flag == "-t" || flag == "--threads") {
-            max_threads = std::stoi(consume_value(i, flag));
+        if (command != "build" && (flag == "-t" || flag == "--threads")) {
+            const std::string raw = consume_value(i, flag);
+            if (!ParsePositiveUInt(raw, max_threads)) {
+                std::cerr << "error: invalid thread count: " << raw << std::endl;
+                return 1;
+            }
             continue;
         }
         if ((command == "query" || command == "test") && (flag == "-p" || flag == "--print")) {
@@ -151,41 +171,24 @@ int main(int argc, char** argv) {
         }
 
         std::cerr << "error: unrecognized arguments: " << flag << std::endl;
-        return 0;
+        return 1;
     }
 
-    auto validate_args = [&]() -> bool {
-        if (db_path.empty() || file_path.empty()) {
-            std::cerr << "usage: apex " << command << " [-d DATABASE] [-f FILE] [-t THREADS]" << std::endl;
-            if (command == "build")
-                std::cerr << "apex: error: the following arguments are required: [-d DATABASE] [-f DATA FILE]"
-                          << std::endl;
-            else
-                std::cerr << "apex: error: the following arguments are required: [-d DATABASE] [-f QUERY FILE]"
-                          << std::endl;
-            return false;
-        }
-        return true;
-    };
+    if (db_path.empty() || file_path.empty()) {
+        std::cerr << "usage: apex " << command << " -d <DATABASE> -f <FILE>"
+                  << (command == "build" ? "" : " [-t THREADS]") << std::endl;
+        std::cerr << "apex: error: the following arguments are required: -d/--database and -f/--file" << std::endl;
+        return 1;
+    }
 
     if (command == "build") {
-        if (validate_args())
-            apex::Create(db_path, file_path);
+        apex::Create(db_path, file_path);
     } else if (command == "query") {
-        if (max_threads == 0)
-            max_threads = 32;
-        if (validate_args())
-            apex::Query(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads), print_results);
+        apex::Query(NormalizeDbPath(db_path), file_path, max_threads, print_results);
     } else if (command == "train") {
-        if (max_threads == 0)
-            max_threads = 32;
-        if (validate_args())
-            apex::Train(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads));
+        apex::Train(NormalizeDbPath(db_path), file_path, max_threads);
     } else if (command == "test") {
-        if (max_threads == 0)
-            max_threads = 32;
-        if (validate_args())
-            apex::Test(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads), print_results);
+        apex::Test(NormalizeDbPath(db_path), file_path, max_threads, print_results);
     }
     return 0;
 }

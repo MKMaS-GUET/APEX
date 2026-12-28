@@ -4,9 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>APEX Query Studio</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -18,10 +15,10 @@
       <div>
         <p class="eyebrow">APEX RDF Platform</p>
         <h1>RDF Studio</h1>
-        <p class="subtitle">数据库管理、数据统计、SPARQL 查询可视化一体化界面</p>
+        <p class="subtitle">数据库管理、索引统计与 SPARQL 查询可视化工作台</p>
       </div>
       <div class="hero-actions">
-        <button id="refreshAllBtn" class="btn btn-secondary">刷新全部</button>
+        <button id="refreshAllBtn" type="button" class="btn btn-secondary">刷新全部</button>
         <a class="btn btn-ghost" href="/healthz" target="_blank" rel="noreferrer">健康检查</a>
       </div>
     </header>
@@ -54,12 +51,12 @@
       <div class="forms-grid">
         <form id="createForm" class="subcard">
           <h3>创建数据库</h3>
-          <label>数据库名</label>
-          <input id="createDbName" type="text" placeholder="例如：watdiv500m" required />
-          <label class="file-field-label">数据文件</label>
+          <label for="createDbName">数据库名</label>
+          <input id="createDbName" type="text" placeholder="例如：wdbench（仅字母/数字/._-）" required />
+          <label class="file-field-label" for="createFileInput">数据文件 (.nt)</label>
           <input id="createFileInput" class="hidden-file-input" type="file" accept=".nt,text/plain,application/n-triples" />
           <div class="create-actions">
-            <button id="chooseFileBtn" type="button" class="btn btn-secondary">上传文件</button>
+            <button id="chooseFileBtn" type="button" class="btn btn-secondary">选择文件</button>
             <button id="createSubmitBtn" type="submit" class="btn btn-primary">创建</button>
           </div>
           <p id="selectedFileName" class="file-name">未选择文件</p>
@@ -67,7 +64,7 @@
 
         <form id="loadForm" class="subcard select-form">
           <h3>加载数据库</h3>
-          <label>从现有数据库中选择</label>
+          <label for="existingDbSelect">从现有数据库中选择</label>
           <select id="existingDbSelect"></select>
           <button id="loadSubmitBtn" type="submit" class="btn btn-primary">加载并切换</button>
           <button id="deleteDbBtn" type="button" class="btn btn-danger">删除数据库</button>
@@ -75,7 +72,10 @@
       </div>
 
       <div class="subcard">
-        <h3>现有的数据库</h3>
+        <div class="subcard-head">
+          <h3>现有的数据库</h3>
+          <span class="hint">点击选中，双击加载</span>
+        </div>
         <div id="allDatabaseStatsCards" class="snapshot-cards"></div>
       </div>
     </section>
@@ -84,15 +84,16 @@
       <div class="panel-head">
         <h2>SPARQL 查询</h2>
         <div class="query-actions">
-          <button id="runQueryBtn" class="btn btn-primary">运行查询</button>
+          <button id="clearQueryBtn" type="button" class="btn btn-ghost">清空</button>
+          <button id="runQueryBtn" type="button" class="btn btn-primary" title="Ctrl+Enter / Cmd+Enter 运行">运行查询</button>
         </div>
       </div>
 
-      <textarea id="queryInput" spellcheck="false" placeholder="请输入查询"></textarea>
+      <textarea id="queryInput" spellcheck="false" placeholder="请输入 SPARQL 查询（Ctrl+Enter 运行）"></textarea>
 
       <div class="stats-grid query-metrics">
         <article class="metric-card">
-          <h3>耗时 (ms)</h3>
+          <h3>总耗时 (ms)</h3>
           <p id="metricElapsed">-</p>
         </article>
         <article class="metric-card">
@@ -111,7 +112,10 @@
 
       <div class="result-head">
         <h3>查询结果</h3>
-        <span class="pill" id="resultDbBadge">数据库：-</span>
+        <div class="result-head-right">
+          <button id="copyCsvBtn" type="button" class="btn btn-ghost btn-sm" disabled>复制 CSV</button>
+          <span class="pill" id="resultDbBadge">数据库：-</span>
+        </div>
       </div>
       <div id="resultMeta" class="result-meta"></div>
 
@@ -142,7 +146,7 @@
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
 </body>
 </html>
