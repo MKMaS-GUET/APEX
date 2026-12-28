@@ -103,6 +103,8 @@ database inside `data/` when the uncompressed file is available.
 | `-d`, `--database` | `build/query/train/test` | Database path or name            |
 | `-f`, `--file`     | `build/query/train/test` | RDF data file or query file      |
 | `-t`, `--threads`  | `query/train/test`       | Number of query execution threads |
+| `-p`, `--print`    | `query/test`             | Print query results (default: on for `query`, off for `test`) |
+| `--no-print`       | `query/test`             | Do not print query results |
 | `--host`           | `server`                 | Server bind host (default `0.0.0.0`) |
 | `--port`           | `server`                 | Server bind port (default `8080`) |
 | `--threads`        | `server`                 | Query threads used by HTTP API (default `32`) |

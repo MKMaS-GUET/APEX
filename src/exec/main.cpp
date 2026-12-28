@@ -39,7 +39,9 @@ constexpr std::string_view kHelpInfo =
     "    Options:\n"
     "      -d, --database <PATH>   Specify the path of the database.\n"
     "      -f, --file <FILE>       Specify the file containing the queries.\n"
-    "      -t, --threads <NUM>     Specify the number of threads (default: 8).\n"
+    "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n"
+    "      -p, --print             Print query results (default: on for query).\n"
+    "      --no-print              Do not print query results.\n"
     "\n"
     "  server\n"
     "    Start APEX HTTP server.\n"
@@ -70,7 +72,9 @@ constexpr std::string_view kHelpInfo =
     "    Options:\n"
     "      -d, --database <NAME>   Specify the name of the database.\n"
     "      -f, --file <FILE>       Specify the file containing the queries to test.\n"
-    "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n";
+    "      -t, --threads <NUM>     Specify the number of threads (default: 32).\n"
+    "      -p, --print             Print query results (default: off for test).\n"
+    "      --no-print              Do not print query results.\n";
 
 [[noreturn]] void PrintHelpAndExit(int code) {
     std::cout << kHelpInfo << std::endl;
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
     std::string db_path;
     std::string file_path;
     int max_threads = 0;
+    bool print_results = (command == "query");
     auto consume_value = [&](int& i, const std::string& flag) -> std::string {
         if (i + 1 >= argc || argv[i + 1][0] == '-') {
             std::cerr << "error: argument " << flag << ": expected one argument" << std::endl;
@@ -134,6 +139,14 @@ int main(int argc, char** argv) {
         }
         if (flag == "-t" || flag == "--threads") {
             max_threads = std::stoi(consume_value(i, flag));
+            continue;
+        }
+        if ((command == "query" || command == "test") && (flag == "-p" || flag == "--print")) {
+            print_results = true;
+            continue;
+        }
+        if ((command == "query" || command == "test") && flag == "--no-print") {
+            print_results = false;
             continue;
         }
 
@@ -162,7 +175,7 @@ int main(int argc, char** argv) {
         if (max_threads == 0)
             max_threads = 32;
         if (validate_args())
-            apex::Query(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads));
+            apex::Query(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads), print_results);
     } else if (command == "train") {
         if (max_threads == 0)
             max_threads = 32;
@@ -172,7 +185,7 @@ int main(int argc, char** argv) {
         if (max_threads == 0)
             max_threads = 32;
         if (validate_args())
-            apex::Test(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads));
+            apex::Test(NormalizeDbPath(db_path), file_path, static_cast<unsigned int>(max_threads), print_results);
     }
     return 0;
 }

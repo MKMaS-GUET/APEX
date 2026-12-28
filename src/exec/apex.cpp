@@ -50,13 +50,12 @@ void Create(const std::string& db_name, const std::string& data_file) {
     std::cout << "create " << db_name << " takes " << diff.count() << " ms." << std::endl;
 }
 
-void Query(const std::string& db_path, const std::string& query_path, unsigned int max_threads) {
+void Query(const std::string& db_path, const std::string& query_path, unsigned int max_threads, bool print) {
     if (db_path != "" and query_path != "") {
         double total_time = 0;
         double execute_time = 0;
         double traverse_time = 0;
         double gen_result_time = 0;
-        bool print = false;
         std::shared_ptr<IndexRetriever> index = std::make_shared<IndexRetriever>(db_path, print);
         std::vector<std::string> sparqls = LoadQueries(query_path);
         if (sparqls.empty())
@@ -112,14 +111,13 @@ void Train(const std::string& db_path, const std::string& query_path, unsigned i
     }
 }
 
-void Test(const std::string& db_path, const std::string& query_path, unsigned int max_threads) {
+void Test(const std::string& db_path, const std::string& query_path, unsigned int max_threads, bool print) {
     if (db_path != "" and query_path != "") {
         double total_time = 0;
         double gen_plan_time = 0;
         double execute_time = 0;
         double traverse_time = 0;
         double gen_result_time = 0;
-        bool print = false;
         std::shared_ptr<IndexRetriever> index = std::make_shared<IndexRetriever>(db_path, print);
         std::vector<std::string> sparqls = LoadQueries(query_path);
         if (sparqls.empty())
@@ -133,7 +131,7 @@ void Test(const std::string& db_path, const std::string& query_path, unsigned in
             SPARQLParser parser = SPARQLParser(sparql);
             QueryExecutor executor = QueryExecutor(index, parser, max_threads);
             executor.Test(service);
-            uint64_t result_count = executor.PrintResult(false);
+            uint64_t result_count = executor.PrintResult(print);
 
             double plan_ms = executor.gen_plan_cost();
             double exec_ms = executor.execute_cost();
